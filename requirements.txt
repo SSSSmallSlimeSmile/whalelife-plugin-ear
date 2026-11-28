@@ -1,0 +1,8 @@
+# 耳朵要的 Python 包。装：<你的python> -m pip install -r requirements.txt
+# 已经装好的会被跳过；torch 已有 CUDA 版时不要加 --upgrade，免得被换成 CPU 版。
+funasr
+sounddevice
+soundfile
+torch
+torchaudio
+kaldi-native-fbank

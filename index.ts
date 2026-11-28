@@ -475,7 +475,7 @@ export async function apply(ctx: Context) {
       lines.push(`[✓] 全流程用时 ${(ms / 1000).toFixed(1)} 秒`);
       return { ok: true, lines };
     }
-    lines.push(`[×] 自检失败：${data.error ?? "没给原因"}`);
+    lines.push(`[×] 自检失败：${explainMissing(String(data.error ?? "没给原因"))}`);
     return { ok: false, lines };
   };
 
@@ -486,11 +486,11 @@ export async function apply(ctx: Context) {
     const line = sidecarOut(out);
     if (!line) {
       const tail = String(out?.stderr ?? "").trim().split(/\r?\n/).slice(-3).join(" / ");
-      return { ok: false, error: `边车没给结果${tail ? "：" + tail : ""}` };
+      return { ok: false, error: explainMissing(`边车没给结果${tail ? "：" + tail : ""}`) };
     }
     try {
       const data = JSON.parse(line);
-      if (!data.ok) return { ok: false, error: data.error ?? "识别失败" };
+      if (!data.ok) return { ok: false, error: explainMissing(String(data.error ?? "识别失败")) };
       return { ok: true, text: String(data.text ?? ""), note: data.note };
     } catch {
       return { ok: false, error: `输出解不开：${line.slice(0, 160)}` };
@@ -507,6 +507,21 @@ export async function apply(ctx: Context) {
       chunks.push(Buffer.from(chunk));
     }
     return Buffer.concat(chunks);
+  };
+
+  /** 把 "No module named 'x'" 翻成能照做的话，别只丢一句英文。 */
+  const PY_DEPS = "funasr sounddevice soundfile torch torchaudio kaldi-native-fbank";
+  const explainMissing = (error: string): string => {
+    const m = /No module named '?([A-Za-z0-9_.\-]+)'?/.exec(error);
+    if (!m) return error;
+    const mod = m[1].split(".")[0];
+    const req = join(HERE, "requirements.txt");
+    return (
+      error +
+      `（缺 Python 包 ${mod}。装依赖：\n` +
+      `"${cfg.python}" -m pip install -r "${req}"\n` +
+      `或者照 README「装之前」那节手动装：${PY_DEPS}）`
+    );
   };
 
   const replyJson = (res: any, code: number, body: any) => {

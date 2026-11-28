@@ -21,7 +21,15 @@ kaldi-native-fbank  funasr 的 fbank 后端；跟 torchaudio 一起漏，同样�
 
 用哪个 Python 都行，系统 Python 或虚拟环境都可以。**建议用虚拟环境**，别污染系统那个。
 
-缺 `sounddevice` 时页面上会直接报 `No module named 'sounddevice'`；缺别的类似，按报错补装即可。
+缺哪个包，回执里会直接给命令（0.1.4 起）——比如自检那行会写成：
+
+```
+[×] 自检失败：No module named 'torchaudio'（缺 Python 包 torchaudio。装依赖：
+"C:\你的\python.exe" -m pip install -r "…\plugins\ear\requirements.txt"
+或者照 README「装之前」那节手动装：funasr sounddevice soundfile torch torchaudio kaldi-native-fbank）
+```
+
+插件目录里有 `requirements.txt`，照那行抄就能装齐。
 
 ```bash
 <你的python> -m pip install funasr sounddevice soundfile torch torchaudio kaldi-native-fbank
