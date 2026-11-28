@@ -35,7 +35,9 @@ ROOT_CONFIG = os.path.normpath(os.path.join(HERE, "..", "..", "..", "config", "c
 
 DEFAULTS = {
     "hotkey": "F9",
-    "url": "http://127.0.0.1:9270",
+    # 空 = 跟宿主走：读同仓库的 config/config.json 里 web.port。
+    # 写死端口时，两个 WhaleLife 实例同时开着会投错那一个。
+    "url": "",
     "min_seconds": 0.35,
     "max_seconds": 60,
     "sample_rate": 16000,
@@ -119,6 +121,37 @@ def load_cfg() -> dict:
         except OSError:
             pass
     return cfg
+
+
+def host_web_port():
+    """从宿主配置读网页端口。插件目录本身属于哪个实例，读到的就是哪个。"""
+    try:
+        with open(ROOT_CONFIG, "r", encoding="utf-8-sig") as fh:
+            port = (json.load(fh) or {}).get("web", {}).get("port")
+        port = int(port)
+        return port if 0 < port < 65536 else None
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
+
+
+def resolve_base(cfg: dict) -> tuple:
+    """投给哪个端口。返回 (base, 说明)。
+
+    宿主配置读得到就用它——那才是「自己这个实例」的端口。
+    读不到才退回 f9.json 里写的，再退回默认。
+    """
+    port = host_web_port()
+    if port:
+        fallback = str(cfg.get("url") or "")
+        if fallback and f":{port}" not in fallback:
+            note = f"宿主 web.port={port}，f9.json 里写的是 {fallback}，按宿主来"
+        else:
+            note = f"宿主 web.port={port}"
+        return f"http://127.0.0.1:{port}", note
+    fallback = str(cfg.get("url") or "")
+    if fallback:
+        return fallback, "宿主配置读不到，用 f9.json 的 url"
+    return "http://127.0.0.1:9270", "宿主配置读不到，也没有 url，用默认 9270"
 
 
 def web_password() -> str:
@@ -263,7 +296,7 @@ def main() -> int:
         print(f"不认识的热键：{name}", file=sys.stderr)
         return 2
 
-    base = str(cfg.get("url") or DEFAULTS["url"])
+    base, base_note = resolve_base(cfg)
     rate = int(cfg["sample_rate"])
     min_s = float(cfg["min_seconds"])
     max_s = float(cfg["max_seconds"])
@@ -273,7 +306,7 @@ def main() -> int:
         log(f"hotkey {name} 已被占用，注册失败", cfg)
         print(f"{name} 已被别的程序占用，换一个键（改 f9.json 的 hotkey）。", file=sys.stderr)
         return 3
-    log(f"hotkey {name} 已注册，端口 {base}", cfg)
+    log(f"hotkey {name} 已注册，端口 {base}（{base_note}）", cfg)
 
     state, frames, stream, np = recorder(rate, cfg.get("device"))
     msg = wintypes.MSG()

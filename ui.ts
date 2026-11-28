@@ -217,6 +217,10 @@ export function renderPage(
   const sessions = opts.sessions ?? [];
   const earFields = pairs(EAR_KEYS, cfg, false, sessions);
   const mouthFields = pairs(MOUTH_KEYS, mouthOk ? cfg : {}, !mouthOk);
+  // 没装嗓子时，页签也禁掉。光把字段禁用，页签看着还能点，容易以为能用。
+  const mouthTab = mouthOk
+    ? '<button type="button" class="pg-tab" data-page="mouth">嗓子</button>'
+    : '<button type="button" class="pg-tab" data-page="mouth" disabled aria-disabled="true" title="没找到「嗓子」插件（voice-gsv），或者它被停用了。装上并启用后这一页才有用。" style="opacity:.45;cursor:not-allowed">嗓子</button>';
   return `<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>耳朵 · 配置</title>
@@ -261,7 +265,7 @@ export function renderPage(
 </style></head><body>
 <div class="pg-tabs">
 <button type="button" class="pg-tab active" data-page="ear">耳朵</button>
-<button type="button" class="pg-tab" data-page="mouth">嗓子</button>
+${mouthTab}
 <div class="pg-tabs-right"><button class="btn primary" type="submit" form="f" id="ok">保存</button><span id="msg"></span></div>
 </div>
 <form id="f">
@@ -292,6 +296,7 @@ const tabs = [...document.querySelectorAll(".pg-tab")];
 const pages = [...document.querySelectorAll(".pg-page")];
 for (const tab of tabs) {
   tab.addEventListener("click", () => {
+    if (tab.disabled) return;
     for (const t of tabs) t.classList.toggle("active", t === tab);
     for (const pg of pages) pg.hidden = pg.id !== "page-" + tab.dataset.page;
   });

@@ -11,10 +11,12 @@
 需要一个装了这几样东西的 Python：
 
 ```
-funasr        识别框架
-sounddevice   录麦克风
-soundfile     读写 wav
-torch         模型推理
+funasr              识别框架
+sounddevice         录麦克风
+soundfile           读写 wav
+torch               模型推理
+torchaudio          funasr 取特征要用；漏装的表现是第一次转写直接 500
+kaldi-native-fbank  funasr 的 fbank 后端；跟 torchaudio 一起漏，同样是 500
 ```
 
 用哪个 Python 都行，系统 Python 或虚拟环境都可以。**建议用虚拟环境**，别污染系统那个。
@@ -22,8 +24,12 @@ torch         模型推理
 缺 `sounddevice` 时页面上会直接报 `No module named 'sounddevice'`；缺别的类似，按报错补装即可。
 
 ```bash
-<你的python> -m pip install funasr sounddevice soundfile torch
+<你的python> -m pip install funasr sounddevice soundfile torch torchaudio kaldi-native-fbank
 ```
+
+只装了 funasr 不够。`funasr` 的依赖里 `torchaudio` 和 `kaldi-native-fbank` 不一定会跟着装上——
+它是可选依赖，漏了不报安装错，等第一次真转写才回 500，报错里写着 `No module named 'torchaudio'`
+或者 `kaldi`。所以上面这行照抄，别省。
 
 ### 二、SenseVoice 模型
 
