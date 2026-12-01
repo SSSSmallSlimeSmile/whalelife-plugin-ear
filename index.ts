@@ -159,7 +159,7 @@ export async function apply(ctx: Context) {
   let inboxCount = 0;
   /** 认领序号 + 进程号：两个实例同时扫到同一句时，靠 rename 抢，只有一个能抢到。 */
   let claimSeq = 0;
-  /** 认领超过这么久还没下文，就当上一个实例已经死了，还原给下一轮。 */
+  /** 旧认领至少等待十分钟，并确认持有进程已退出，才允许恢复。 */
   const STALE_CLAIM_MS = 10 * 60 * 1000;
 
   const inboxPending = () => {
@@ -178,6 +178,7 @@ export async function apply(ctx: Context) {
   /** 把认领还原成原名（这段没处理完就退出，留给下一轮）。 */
   const unclaim = (claim: string, file: string): boolean => {
     try {
+      if (existsSync(file)) throw new Error("同名收件已存在，保留认领供人工核对");
       renameSync(claim, file);
       return true;
     } catch (error) {
@@ -187,8 +188,7 @@ export async function apply(ctx: Context) {
   };
 
   /** 收尾：先清空再删。删不掉就挪进 dead。
-   *  清空这一步是关键——万一删不了也挪不了，下一轮再扫到它时是空文件，识别不出话，
-   *  不会把同一句再投一次。免了"重试多少次"这回事。 */
+   *  调用前必须改成 .done；清空、删除和挪 dead 全失败时也不再恢复或识别。 */
   const dropClaim = (claim: string, name: string) => {
     try {
       truncateSync(claim, 0);
@@ -210,7 +210,7 @@ export async function apply(ctx: Context) {
     }
   };
 
-  /** 上一个实例没跑完就被 reload 掉，会留下 .claim。超过十分钟没人管就还原。 */
+  /** 只恢复持有进程已退出的旧认领；存活或无法确认的持有者一律不抢。 */
   const recoverStaleClaims = () => {
     let names: string[] = [];
     try {
@@ -221,9 +221,21 @@ export async function apply(ctx: Context) {
     const now = Date.now();
     for (const n of names) {
       const claim = join(INBOX, n);
-      const t = statSync(claim, { throwIfNoEntry: false })?.mtimeMs ?? 0;
+      if (!/\.wav\.\d+\.\d+\.claim$/.test(n)) continue;
+      let info;
+      try { info = statSync(claim); } catch { continue; }
+      const t = info.mtimeMs;
       if (t && now - t < STALE_CLAIM_MS) continue;
+      const owner = Number(/\.(\d+)\.\d+\.claim$/.exec(n)![1]);
+      try { process.kill(owner, 0); continue; }
+      catch (error: any) { if (error?.code !== "ESRCH") continue; }
+      if (info.isFile() && info.size === 0) {
+        try { renameSync(claim, claim + ".done"); dropClaim(claim + ".done", n); }
+        catch (error) { ctx.logger.warn("耳朵收尾空认领失败：" + String(error)); }
+        continue;
+      }
       const back = claimBase(claim);
+      if (existsSync(back)) continue;
       try {
         renameSync(claim, back);
         ctx.logger.warn("耳朵捡回一个没人管的认领：" + n);
@@ -292,9 +304,16 @@ export async function apply(ctx: Context) {
 
         // 不能 await：enqueue 要等当前这一轮跑完才 resolve，一 await 就卡在这儿，
         // 收件箱后面的句子全堵着，文件也删不掉。投递自己会记 lastError。
+        // 先持久化终态；清空、删除和挪 dead 全失败也不会重新识别或投递。
+        const done = claim + ".done";
+        try { renameSync(claim, done); }
+        catch (error) {
+          ctx.logger.warn("耳朵无法标记收件完成，未投递：" + String(error));
+          continue;
+        }
         if (text) void deliver(text);
         inboxCount += 1;
-        dropClaim(claim, item.n);
+        dropClaim(done, item.n);
       }
     } finally {
       inboxBusy = false;
