@@ -12,7 +12,8 @@
     pythonw hold_to_talk.py            常驻
     python  hold_to_talk.py --probe    自检（不占热键，录 2 秒看能不能出声）
 
-配置在同目录 f9.json，第一次运行自动生成。
+配置在 --data-dir 指定的目录（默认脚本同目录）里的 f9.json，第一次运行自动生成。
+    插件拉起时会把它指到插件自己的 data/f9，这样卸载预览不会去盘问程序目录里的运行产物。
 """
 from __future__ import annotations
 
@@ -29,7 +30,23 @@ import wave
 from ctypes import wintypes
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-CFG_PATH = os.path.join(HERE, "f9.json")
+
+
+def _arg_value(name: str) -> str:
+    argv = sys.argv
+    for i, a in enumerate(argv):
+        if a == name and i + 1 < len(argv):
+            return argv[i + 1]
+        if a.startswith(name + "="):
+            return a.split("=", 1)[1]
+    return ""
+
+
+# 配置和日志放哪：默认脚本同目录，插件拉起时用 --data-dir 指到 data/f9。
+# 放在插件的数据目录里，卸载时那两样跟着 data/ 一起走，不留程序目录里的孤儿文件。
+DATA_DIR = os.path.normpath(_arg_value("--data-dir") or HERE)
+CFG_PATH = os.path.join(DATA_DIR, "f9.json")
+LOG_PATH = os.path.join(DATA_DIR, "f9.log")
 
 DEFAULTS = {
     "hotkey": "F9",
@@ -45,7 +62,7 @@ DEFAULTS = {
     "sample_rate": 16000,
     "device": None,
     "beep": True,
-    "log": os.path.join(HERE, "f9.log"),
+    # 空 = 用 DATA_DIR 下的 f9.log；配置里写了固定路径才跟着那个。
 }
 
 VK = {
@@ -85,17 +102,11 @@ def parse_hotkey(spec):
 
 
 def hotkey_arg():
-    argv = sys.argv
-    for i, a in enumerate(argv):
-        if a == "--hotkey" and i + 1 < len(argv):
-            return argv[i + 1]
-        if a.startswith("--hotkey="):
-            return a.split("=", 1)[1]
-    return ""
+    return _arg_value("--hotkey")
 
 
 def log(line: str, cfg: dict | None = None) -> None:
-    path = (cfg or {}).get("log") or DEFAULTS["log"]
+    path = (cfg or {}).get("log") or LOG_PATH
     try:
         with open(path, "a", encoding="utf-8") as fh:
             fh.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S')} {line}\n")
@@ -111,6 +122,7 @@ def load_cfg() -> dict:
                 saved = json.load(fh)
             if not isinstance(saved, dict):
                 raise ValueError("配置必须是 JSON 对象")
+            saved.pop("log", None)  # 旧配置里记着旧的日志路径，搬过目录就成死路径了
             cfg.update(saved)
         except (OSError, ValueError) as exc:
             message = f"读取 f9.json 失败，使用默认值：{exc}"
@@ -118,6 +130,7 @@ def load_cfg() -> dict:
             print(message, file=sys.stderr)
     else:
         try:
+            os.makedirs(DATA_DIR, exist_ok=True)
             with open(CFG_PATH, "w", encoding="utf-8") as fh:
                 json.dump(DEFAULTS, fh, ensure_ascii=False, indent=2)
         except OSError:

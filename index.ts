@@ -8,7 +8,7 @@
 import type { Context } from "../../core/context.ts";
 import { execFile, spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { mkdir, writeFile } from "node:fs/promises";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, truncateSync, utimesSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, truncateSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -523,8 +523,42 @@ export async function apply(ctx: Context) {
 
   // —— F9 全局热键扩展：由插件拉起/收掉，跟 WhaleLife 同生共死 ——
   const f9Script = join(HERE, "f9", "hold_to_talk.py");
+  /** F9 的配置和日志放这儿：data/f9。以前放在程序目录 f9/ 下，
+   *  卸载预览会问「这两样是谁的」，答不上来就不让卸。 */
+  const f9Data = join(HERE, "data", "f9");
   let f9Child: ReturnType<typeof spawn> | null = null;
   let f9StartedAt = 0;
+
+  /** 把旧位置（f9/f9.json、f9/f9.log）搬到 data/f9 下，老用户不用重新设置。
+   *  配置里那个 log 字段记的是绝对路径，搬完是死路径，顺手删掉。 */
+  const migrateF9Data = () => {
+    const moved: string[] = [];
+    try {
+      mkdirSync(f9Data, { recursive: true });
+    } catch (error: any) {
+      return { moved, error: error?.message ?? String(error) };
+    }
+    for (const name of ["f9.json", "f9.log"]) {
+      const from = join(HERE, "f9", name);
+      const to = join(f9Data, name);
+      if (!existsSync(from) || existsSync(to)) continue;
+      try {
+        if (name === "f9.json") {
+          const old = JSON.parse(readFileSync(from, "utf8").replace(/^\uFEFF/, ""));
+          delete old.log;
+          writeFileSync(to, JSON.stringify(old, null, 2) + "\n", "utf8");
+        } else {
+          copyFileSync(from, to);
+        }
+        unlinkSync(from);
+        moved.push(name);
+      } catch (error: any) {
+        ctx.logger.warn(`F9 旧文件搬不动：${from} —— ${error?.message ?? error}`);
+      }
+    }
+    if (moved.length) ctx.logger.info("F9 数据已搬到 data/f9：" + moved.join("、"));
+    return { moved };
+  };
 
   /** python.exe → 同目录 pythonw.exe；找不到就退回原样。 */
   const f9Interpreter = () => {
@@ -541,13 +575,17 @@ export async function apply(ctx: Context) {
     if (f9Child) return { ok: false, reason: "已经在跑了" };
     if (ctx.signal.aborted) return { ok: false, reason: "插件正在停止" };
     if (!existsSync(f9Script)) return { ok: false, reason: "脚本不在：" + f9Script };
+    const mig = migrateF9Data();
+    if (mig.error) return { ok: false, reason: "建不了数据目录：" + mig.error };
     const exe = f9Interpreter();
     try {
-      const c = spawn(exe, [f9Script, "--hotkey", cfg.f9_hotkey || "F9"], {
+      const c = spawn(exe, [f9Script, "--hotkey", cfg.f9_hotkey || "F9", "--data-dir", f9Data], {
         cwd: join(HERE, "f9"),
         windowsHide: true,
         stdio: ["ignore", "ignore", "pipe"],
-        env: { ...process.env, PYTHONIOENCODING: "utf-8" },
+        // PYTHONDONTWRITEBYTECODE：别在程序目录里留 __pycache__，
+        // 卸载时那也算说不清归属的东西。
+        env: { ...process.env, PYTHONIOENCODING: "utf-8", PYTHONDONTWRITEBYTECODE: "1" },
       });
       f9Child = c;
       f9StartedAt = Date.now();
@@ -597,6 +635,7 @@ export async function apply(ctx: Context) {
 
   const f9State = () => ({
     running: !!f9Child,
+    dataDir: f9Data,
     pid: f9Child?.pid ?? null,
     uptime: f9Child ? Math.round((Date.now() - f9StartedAt) / 1000) : 0,
     python: f9Interpreter(),

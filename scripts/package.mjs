@@ -8,8 +8,8 @@
  * ear 没有 package.json、没有 dist/，宿主编译的就是目录里的 .ts 本身，
  * 所以源目录 = 插件目录。排除的只有运行产物：
  *   data/            配置与应答音频
- *   f9/f9.json       F9 边车第一次运行时自己生成（含本机绝对路径）
- *   f9/f9.log        运行日志
+ *   f9/f9.json       （旧位置）F9 的配置，现在生成在 data/f9 下；两条留着兼容没迁移干净的旧安装
+ *   f9/f9.log        （旧位置）F9 的日志
  *   __pycache__/
  *   .tmp/ .artifacts/ .git/ scripts/ *.bak-*
  * f9/ 下的 .py 和 .bat 是源码，必须打进去。
