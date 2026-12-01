@@ -210,6 +210,35 @@ export async function apply(ctx: Context) {
     }
   };
 
+  /** dead 里只是清空过的空壳，留个名字做记录就够，不必无限长。
+   *  十分钟最多扫一次，一次最多清 DEAD_PRUNE_BATCH 个，别让清理本身拖住收件。 */
+  const DEAD_KEEP = 50;
+  const DEAD_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+  const DEAD_PRUNE_BATCH = 20;
+  let deadPrunedAt = 0;
+  const pruneDead = () => {
+    const now = Date.now();
+    if (now - deadPrunedAt < 10 * 60 * 1000) return;
+    deadPrunedAt = now;
+    let names: string[] = [];
+    try { names = readdirSync(DEAD); } catch { return; }
+    if (!names.length) return;
+    const items = names.map((n) => {
+      let t = 0;
+      try { t = statSync(join(DEAD, n)).mtimeMs; } catch { /* 刚被别的实例删掉 */ }
+      return { n, t };
+    }).sort((a, b) => b.t - a.t);
+    const doomed = items
+      .filter((one, i) => i >= DEAD_KEEP || (one.t > 0 && now - one.t > DEAD_MAX_AGE_MS))
+      .slice(0, DEAD_PRUNE_BATCH);
+    let gone = 0;
+    for (const one of doomed) {
+      try { rmSync(join(DEAD, one.n), { force: true }); gone += 1; }
+      catch (error) { ctx.logger.warn("耳朵清理 dead 失败：" + String(error)); }
+    }
+    if (gone) ctx.logger.info(`耳朵清掉 ${gone} 个 dead 残留（只留最近 ${DEAD_KEEP} 个、7 天内）`);
+  };
+
   /** 只恢复持有进程已退出的旧认领；存活或无法确认的持有者一律不抢。 */
   const recoverStaleClaims = () => {
     let names: string[] = [];
@@ -252,6 +281,7 @@ export async function apply(ctx: Context) {
       let names: string[] = [];
       try {
         recoverStaleClaims();
+        pruneDead();
         names = readdirSync(INBOX).filter((n) => n.endsWith(".wav"));
       } catch {
         return; // 目录还没建，等 F9 那边写第一句
