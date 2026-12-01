@@ -8,7 +8,7 @@
 import type { Context } from "../../core/context.ts";
 import { execFile, spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { mkdir, writeFile } from "node:fs/promises";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, truncateSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -153,8 +153,14 @@ export async function apply(ctx: Context) {
    *  F9 那个小进程把录音写成 wav 丢进 data/inbox，这边扫到就识别、投递。
    *  这样它不用连网页端口、不用读宿主密码，也就不会在动态端口或者多实例时投错。 */
   const INBOX = join(HERE, "data", "inbox");
+  /** 删不掉、挪不走的收件，放这儿，不再参与识别。 */
+  const DEAD = join(INBOX, "dead");
   let inboxBusy = false;
   let inboxCount = 0;
+  /** 认领序号 + 进程号：两个实例同时扫到同一句时，靠 rename 抢，只有一个能抢到。 */
+  let claimSeq = 0;
+  /** 认领超过这么久还没下文，就当上一个实例已经死了，还原给下一轮。 */
+  const STALE_CLAIM_MS = 10 * 60 * 1000;
 
   const inboxPending = () => {
     try {
@@ -164,12 +170,76 @@ export async function apply(ctx: Context) {
     }
   };
 
+  /** 认领名 → 原名。规则跟认领时那行拼法绑在一起，别单独改。 */
+  const claimBase = (claim: string) => claim.replace(/\.\d+\.\d+\.claim$/, "");
+  /** 认领后缀，带上进程号和序号。 */
+  const claimName = (file: string) => `${file}.${process.pid}.${++claimSeq}.claim`;
+
+  /** 把认领还原成原名（这段没处理完就退出，留给下一轮）。 */
+  const unclaim = (claim: string, file: string): boolean => {
+    try {
+      renameSync(claim, file);
+      return true;
+    } catch (error) {
+      ctx.logger.warn("耳朵还原收件失败：" + String(error));
+      return false;
+    }
+  };
+
+  /** 收尾：先清空再删。删不掉就挪进 dead。
+   *  清空这一步是关键——万一删不了也挪不了，下一轮再扫到它时是空文件，识别不出话，
+   *  不会把同一句再投一次。免了"重试多少次"这回事。 */
+  const dropClaim = (claim: string, name: string) => {
+    try {
+      truncateSync(claim, 0);
+    } catch (error) {
+      ctx.logger.warn("耳朵清空收件失败：" + String(error));
+    }
+    try {
+      rmSync(claim, { force: true });
+      return;
+    } catch (error) {
+      ctx.logger.warn("耳朵删收件箱文件失败：" + String(error));
+    }
+    try {
+      mkdirSync(DEAD, { recursive: true });
+      renameSync(claim, join(DEAD, name + "." + Date.now()));
+      ctx.logger.warn("耳朵把删不掉的文件挪进 dead：" + name);
+    } catch (error2) {
+      ctx.logger.warn("耳朵挪 dead 也失败：" + String(error2));
+    }
+  };
+
+  /** 上一个实例没跑完就被 reload 掉，会留下 .claim。超过十分钟没人管就还原。 */
+  const recoverStaleClaims = () => {
+    let names: string[] = [];
+    try {
+      names = readdirSync(INBOX).filter((n) => n.endsWith(".claim"));
+    } catch {
+      return;
+    }
+    const now = Date.now();
+    for (const n of names) {
+      const claim = join(INBOX, n);
+      const t = statSync(claim, { throwIfNoEntry: false })?.mtimeMs ?? 0;
+      if (t && now - t < STALE_CLAIM_MS) continue;
+      const back = claimBase(claim);
+      try {
+        renameSync(claim, back);
+        ctx.logger.warn("耳朵捡回一个没人管的认领：" + n);
+      } catch (error) {
+        ctx.logger.warn("耳朵捡回认领失败：" + String(error));
+      }
+    }
+  };
+
   const drainInbox = async () => {
     if (inboxBusy) return;
     inboxBusy = true;
     try {
       let names: string[] = [];
       try {
+        recoverStaleClaims();
         names = readdirSync(INBOX).filter((n) => n.endsWith(".wav"));
       } catch {
         return; // 目录还没建，等 F9 那边写第一句
@@ -180,34 +250,51 @@ export async function apply(ctx: Context) {
         .sort((a, b) => a.t - b.t)
         .slice(0, 4);
       for (const item of batch) {
+        if (ctx.signal.aborted) return; // 正在卸载，剩下的留给下一轮
         const file = join(INBOX, item.n);
+        const claim = claimName(file);
+        // 认领：rename 是原子的，两个实例同时扫到也只有一个能拿到。
         try {
-          const r = await recognize(file);
+          renameSync(file, claim);
+        } catch {
+          continue; // 被另一个实例抢走了，或者已经不在了
+        }
+        // 改名会把原文件的 mtime 一起带过来（F9 写的新录音还好，拷来的旧文件就成"陈年认领"了）。
+        // 认领时间要按现在算，不然自己的活会被自己当过期抢回去。
+        try {
+          const now = new Date();
+          utimesSync(claim, now, now);
+        } catch (error) {
+          ctx.logger.warn("耳朵刷认领时间失败：" + String(error));
+        }
+
+        let text = "";
+        try {
+          const r = await recognize(claim);
           if (!r.ok) {
             lastError = "收件箱 " + item.n + "：" + r.error;
             ctx.logger.warn("耳朵识别失败：" + lastError);
-            continue;
+          } else {
+            text = String(r.text ?? "").trim();
+            if (!text) ctx.logger.info("耳朵收件箱 " + item.n + "：没听清说什么");
+            else ctx.logger.info("耳朵收件箱 " + item.n + "：" + text);
           }
-          const text = String(r.text ?? "").trim();
-          if (!text) {
-            ctx.logger.info("耳朵收件箱 " + item.n + "：没听清说什么");
-            continue;
-          }
-          ctx.logger.info("耳朵收件箱 " + item.n + "：" + text);
-          // 不能 await：enqueue 要等当前这一轮跑完才 resolve，一 await 就卡在这儿，
-          // 收件箱后面的句子全堵着，文件也删不掉。投递自己会记 lastError。
-          void deliver(text);
         } catch (error: any) {
           lastError = "收件箱 " + item.n + "：" + (error?.message ?? String(error));
           ctx.logger.warn("耳朵处理收件失败：" + lastError);
-        } finally {
-          inboxCount += 1;
-          try {
-            rmSync(file, { force: true });
-          } catch (error) {
-            ctx.logger.warn("耳朵删收件箱文件失败：" + String(error));
-          }
         }
+
+        // 这一轮已经被卸载：别投递（新实例会重新扫到），把文件还回去。
+        if (ctx.signal.aborted) {
+          unclaim(claim, file);
+          return;
+        }
+
+        // 不能 await：enqueue 要等当前这一轮跑完才 resolve，一 await 就卡在这儿，
+        // 收件箱后面的句子全堵着，文件也删不掉。投递自己会记 lastError。
+        if (text) void deliver(text);
+        inboxCount += 1;
+        dropClaim(claim, item.n);
       }
     } finally {
       inboxBusy = false;
