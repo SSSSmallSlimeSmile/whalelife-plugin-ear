@@ -1,5 +1,5 @@
 id: ear
 name: 耳朵
-description: 麦克风转字投进会话（SenseVoice）。回话由「嗓子」插件负责，默认关闭
-version: 0.1.4
+description: 麦克风转字投进会话（SenseVoice）。回话由「嗓子」插件负责，默认关闭。F9 全局热键录音写进插件自己的收件箱，不连网页端口、不读宿主密码
+version: 0.1.5
 apiVersion: "1"

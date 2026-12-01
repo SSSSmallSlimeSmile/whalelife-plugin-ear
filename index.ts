@@ -8,7 +8,7 @@
 import type { Context } from "../../core/context.ts";
 import { execFile, spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { mkdir, writeFile } from "node:fs/promises";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -29,7 +29,12 @@ function speechPlugin(): string | null {
     }
     return null;
   } catch {
-    return "voice-gsv";
+    // plugins.json 读不到（首次安装时还没生成）或者坏了，不能当成「嗓子可用」：
+    // 那会在只装耳朵的环境里让「嗓子」页签可点。没有停用列表就按目录判断。
+    for (const id of ["voice-gsv", "mouth"]) {
+      if (existsSync(join(HERE, "..", id, "plugin.yaml"))) return id;
+    }
+    return null;
   }
 }
 
@@ -143,6 +148,77 @@ export async function apply(ctx: Context) {
       pending -= 1;
     }
   };
+
+  /** F9 的收件箱。
+   *  F9 那个小进程把录音写成 wav 丢进 data/inbox，这边扫到就识别、投递。
+   *  这样它不用连网页端口、不用读宿主密码，也就不会在动态端口或者多实例时投错。 */
+  const INBOX = join(HERE, "data", "inbox");
+  let inboxBusy = false;
+  let inboxCount = 0;
+
+  const inboxPending = () => {
+    try {
+      return readdirSync(INBOX).filter((n) => n.endsWith(".wav")).length;
+    } catch {
+      return 0;
+    }
+  };
+
+  const drainInbox = async () => {
+    if (inboxBusy) return;
+    inboxBusy = true;
+    try {
+      let names: string[] = [];
+      try {
+        names = readdirSync(INBOX).filter((n) => n.endsWith(".wav"));
+      } catch {
+        return; // 目录还没建，等 F9 那边写第一句
+      }
+      if (!names.length) return;
+      const batch = names
+        .map((n) => ({ n, t: statSync(join(INBOX, n), { throwIfNoEntry: false })?.mtimeMs ?? 0 }))
+        .sort((a, b) => a.t - b.t)
+        .slice(0, 4);
+      for (const item of batch) {
+        const file = join(INBOX, item.n);
+        try {
+          const r = await recognize(file);
+          if (!r.ok) {
+            lastError = "收件箱 " + item.n + "：" + r.error;
+            ctx.logger.warn("耳朵识别失败：" + lastError);
+            continue;
+          }
+          const text = String(r.text ?? "").trim();
+          if (!text) {
+            ctx.logger.info("耳朵收件箱 " + item.n + "：没听清说什么");
+            continue;
+          }
+          ctx.logger.info("耳朵收件箱 " + item.n + "：" + text);
+          // 不能 await：enqueue 要等当前这一轮跑完才 resolve，一 await 就卡在这儿，
+          // 收件箱后面的句子全堵着，文件也删不掉。投递自己会记 lastError。
+          void deliver(text);
+        } catch (error: any) {
+          lastError = "收件箱 " + item.n + "：" + (error?.message ?? String(error));
+          ctx.logger.warn("耳朵处理收件失败：" + lastError);
+        } finally {
+          inboxCount += 1;
+          try {
+            rmSync(file, { force: true });
+          } catch (error) {
+            ctx.logger.warn("耳朵删收件箱文件失败：" + String(error));
+          }
+        }
+      }
+    } finally {
+      inboxBusy = false;
+    }
+  };
+
+  const inboxTimer = setInterval(() => {
+    if (ctx.signal.aborted) return;
+    void drainInbox();
+  }, 1200);
+  ctx.signal.addEventListener("abort", () => clearInterval(inboxTimer));
 
   const handleLine = async (line: string) => {
     const s = line.trim();
@@ -302,6 +378,9 @@ export async function apply(ctx: Context) {
       if (last) parts.push(`最后一句：${last}`);
       if (lastError) parts.push(`上次出错：${lastError}`);
       if (child?.pid) parts.push(`pid=${child.pid}`);
+      const waiting = inboxPending();
+      if (waiting) parts.push(`收件箱还有 ${waiting} 句没处理`);
+      if (inboxCount) parts.push(`收件箱已处理 ${inboxCount} 句`);
       return parts.join("｜");
     },
   });

@@ -30,14 +30,16 @@ from ctypes import wintypes
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CFG_PATH = os.path.join(HERE, "f9.json")
-# plugins/ear/f9/ -> 仓库根 -> config/config.json
-ROOT_CONFIG = os.path.normpath(os.path.join(HERE, "..", "..", "..", "config", "config.json"))
 
 DEFAULTS = {
     "hotkey": "F9",
-    # 空 = 跟宿主走：读同仓库的 config/config.json 里 web.port。
-    # 写死端口时，两个 WhaleLife 实例同时开着会投错那一个。
+    # 空 = 走收件箱：录音写进本插件目录的 data/inbox，插件自己扫到就识别投递。
+    # 这条路不连网页端口，所以不存在「两个实例投错」和「读宿主密码」这两件事。
     "url": "",
+    # 收件箱目录；空 = 本插件目录下的 data/inbox。
+    "inbox": "",
+    # 只有 url 非空、走 HTTP 投递时才用：形如 whale=abc123。脚本不自己去读宿主配置。
+    "cookie": "",
     "min_seconds": 0.35,
     "max_seconds": 60,
     "sample_rate": 16000,
@@ -123,67 +125,63 @@ def load_cfg() -> dict:
     return cfg
 
 
-def host_web_port():
-    """从宿主配置读网页端口。插件目录本身属于哪个实例，读到的就是哪个。"""
-    try:
-        with open(ROOT_CONFIG, "r", encoding="utf-8-sig") as fh:
-            port = (json.load(fh) or {}).get("web", {}).get("port")
-        port = int(port)
-        return port if 0 < port < 65536 else None
-    except (OSError, ValueError, TypeError, AttributeError):
-        return None
+LEGACY_DEFAULT_URL = "http://127.0.0.1:9270"
 
 
-def resolve_base(cfg: dict) -> tuple:
-    """投给哪个端口。返回 (base, 说明)。
+def inbox_dir(cfg: dict) -> str:
+    """收件箱：本插件目录下的 data/inbox。
 
-    宿主配置读得到就用它——那才是「自己这个实例」的端口。
-    读不到才退回 f9.json 里写的，再退回默认。
+    放在插件目录里是有意的——这个目录本身就属于启动它的那个实例，
+    所以两个 WhaleLife 同时开着，也不会投到另一个上去。
     """
-    port = host_web_port()
-    if port:
-        fallback = str(cfg.get("url") or "")
-        if fallback and f":{port}" not in fallback:
-            note = f"宿主 web.port={port}，f9.json 里写的是 {fallback}，按宿主来"
-        else:
-            note = f"宿主 web.port={port}"
-        return f"http://127.0.0.1:{port}", note
-    fallback = str(cfg.get("url") or "")
-    if fallback:
-        return fallback, "宿主配置读不到，用 f9.json 的 url"
-    return "http://127.0.0.1:9270", "宿主配置读不到，也没有 url，用默认 9270"
-
-
-def web_password() -> str:
-    """从宿主配置里取网页密码。同机同权限，脚本读得到，不另存在别处。"""
+    raw = str(cfg.get("inbox") or "").strip()
+    path = os.path.normpath(raw or os.path.join(HERE, "..", "data", "inbox"))
     try:
-        with open(ROOT_CONFIG, "r", encoding="utf-8-sig") as fh:
-            return str((json.load(fh) or {}).get("web", {}).get("password") or "")
-    except (OSError, ValueError):
-        return ""
+        os.makedirs(path, exist_ok=True)
+    except OSError as exc:
+        raise RuntimeError(f"建不了收件箱 {path}：{exc}")
+    return path
 
 
-def login(base: str) -> str:
-    """换一个 whale= 的 cookie。失败返回空串，那就只能本地录，投不进会话。"""
-    pwd = web_password()
-    data = json.dumps({"password": pwd}).encode("utf-8")
-    req = urllib.request.Request(
-        base.rstrip("/") + "/api/login",
-        data=data,
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
+def target_of(cfg: dict) -> tuple:
+    """投到哪儿。返回 (mode, 目标, 说明)。
+
+    默认走收件箱：把 wav 写进插件目录，插件那边扫到就识别、投递。
+    这条路不碰网页端口，也不碰宿主的网页密码——动态端口、多实例都对得上。
+
+    只有 f9.json 里显式写了 url 才走 HTTP。旧版本自动写进去的那个默认值
+    （http://127.0.0.1:9270）按「没设」处理，免得老配置升级后照旧投错端口。
+    """
+    url = str(cfg.get("url") or "").strip()
+    if url and url.rstrip("/") != LEGACY_DEFAULT_URL:
+        return "http", url, "f9.json 里显式写了 url"
+    box = inbox_dir(cfg)
+    if url:
+        return "inbox", box, f"f9.json 的 url 还是旧的默认值 {url}，改走收件箱"
+    return "inbox", box, "收件箱（默认，不连网页端口）"
+
+
+def post_inbox(path: str, wav_bytes: bytes) -> str:
+    """把这段录音放进收件箱。先写 .part 再改名，插件不会读到半截文件。"""
+    name = f"f9-{int(time.time() * 1000)}-{os.getpid()}.wav"
+    final = os.path.join(path, name)
+    temp = final + ".part"
     try:
-        with urllib.request.urlopen(req, timeout=8) as res:
-            raw = res.headers.get("Set-Cookie") or ""
-    except (urllib.error.URLError, OSError) as exc:
-        log(f"login failed: {exc}")
-        return ""
-    for part in raw.split(";"):
-        part = part.strip()
-        if part.startswith("whale="):
-            return part
-    return ""
+        with open(temp, "wb") as fh:
+            fh.write(wav_bytes)
+        os.replace(temp, final)
+    except OSError as exc:
+        try:
+            os.remove(temp)
+        except OSError:
+            pass
+        return f"写收件箱失败：{exc}"
+    return f"已放进收件箱 {name}"
+
+
+def cookie_of(cfg: dict) -> str:
+    """走 HTTP 时才用。显式写在 f9.json 里，脚本自己不去读宿主配置。"""
+    return str(cfg.get("cookie") or "").strip()
 
 
 def post_wav(base: str, cookie: str, wav_bytes: bytes) -> str:
@@ -296,7 +294,7 @@ def main() -> int:
         print(f"不认识的热键：{name}", file=sys.stderr)
         return 2
 
-    base, base_note = resolve_base(cfg)
+    mode, target, target_note = target_of(cfg)
     rate = int(cfg["sample_rate"])
     min_s = float(cfg["min_seconds"])
     max_s = float(cfg["max_seconds"])
@@ -306,20 +304,10 @@ def main() -> int:
         log(f"hotkey {name} 已被占用，注册失败", cfg)
         print(f"{name} 已被别的程序占用，换一个键（改 f9.json 的 hotkey）。", file=sys.stderr)
         return 3
-    log(f"hotkey {name} 已注册，端口 {base}（{base_note}）", cfg)
+    log(f"hotkey {name} 已注册，投递 {target}（{target_note}）", cfg)
 
     state, frames, stream, np = recorder(rate, cfg.get("device"))
     msg = wintypes.MSG()
-    cookie = ""
-    cookie_at = 0.0
-
-    def ensure_cookie() -> str:
-        nonlocal cookie, cookie_at
-        if cookie and time.time() - cookie_at < 1800:
-            return cookie
-        cookie = login(base)
-        cookie_at = time.time()
-        return cookie
 
     try:
         while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) != 0:
@@ -348,11 +336,13 @@ def main() -> int:
             if len(wav_bytes) < 2000:
                 log("skip empty", cfg)
                 continue
-            use = ensure_cookie()
-            if not use:
-                log("no cookie, 投不进去", cfg)
-                continue
-            result = post_wav(base, use, wav_bytes)
+            if mode == "inbox":
+                result = post_inbox(target, wav_bytes)
+            else:
+                cookie = cookie_of(cfg)
+                if not cookie:
+                    log("走 HTTP 但 f9.json 里没填 cookie，这条会 401；要么填 cookie，要么把 url 清空走收件箱", cfg)
+                result = post_wav(target, cookie, wav_bytes)
             log(f"held={held:.2f}s -> {result}", cfg)
     finally:
         try:
