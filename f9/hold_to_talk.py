@@ -138,7 +138,26 @@ def load_cfg() -> dict:
     return cfg
 
 
-LEGACY_DEFAULT_URL = "http://127.0.0.1:9270"
+# 旧版本自动写进 f9.json 的默认投递地址。它们一律按「没设」处理，免得老配置
+# 升级后照旧投到写死的 9270——动态端口、或者同时开着第二个实例时，那就是投错地方。
+# 带路径后缀的写法（/ear、/plugins/ear/utter）是同一批老配置留下的，一起认。
+LEGACY_URLS = (
+    "http://127.0.0.1:9270",
+    "http://127.0.0.1:9270/ear",
+    "http://127.0.0.1:9270/plugins/ear/utter",
+)
+
+
+def is_legacy_url(url: str) -> bool:
+    """是不是旧版那套写死的默认地址（允许带路径后缀）。"""
+    u = (url or "").strip().rstrip("/")
+    if not u:
+        return False
+    for item in LEGACY_URLS:
+        base = item.rstrip("/")
+        if u == base or u.startswith(base + "/"):
+            return True
+    return False
 
 
 def inbox_dir(cfg: dict) -> str:
@@ -166,11 +185,11 @@ def target_of(cfg: dict) -> tuple:
     （http://127.0.0.1:9270）按「没设」处理，免得老配置升级后照旧投错端口。
     """
     url = str(cfg.get("url") or "").strip()
-    if url and url.rstrip("/") != LEGACY_DEFAULT_URL:
+    if url and not is_legacy_url(url):
         return "http", url, "f9.json 里显式写了 url"
     box = inbox_dir(cfg)
     if url:
-        return "inbox", box, f"f9.json 的 url 还是旧的默认值 {url}，改走收件箱"
+        return "inbox", box, f"f9.json 的 url 是旧版写死的默认地址 {url}，改走收件箱"
     return "inbox", box, "收件箱（默认，不连网页端口）"
 
 
