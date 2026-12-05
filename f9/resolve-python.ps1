@@ -159,7 +159,11 @@ try {
 
   # Config and log go to the plugin's data\f9, never this program dir, so that
   # uninstalling the plugin does not leave files the host cannot account for.
-  if (-not $Data.Contains('"')) { $Data = [System.IO.Path]::GetFullPath($Data) }
+  # Resolve relative to the PowerShell location, not the process working dir:
+  # from an existing session those two can differ.
+  if (-not $Data.Contains('"')) {
+    $Data = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Data)
+  }
   if (Test-Path -LiteralPath $Data) {
     if (-not (Test-Path -LiteralPath $Data -PathType Container)) {
       Write-Host "[ear] Data path is not a directory: $Data"
