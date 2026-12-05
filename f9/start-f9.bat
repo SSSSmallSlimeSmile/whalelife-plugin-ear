@@ -12,7 +12,12 @@ rem that; not passing path values through cmd does.
 rem
 rem "%~dp0" below is expanded once by cmd and never rescanned, so an install path
 rem containing %VAR% survives. Quotes keep & ^ and spaces inert.
+rem
+rem ERRORLEVEL is a real environment variable name too: an inherited one would
+rem shadow the exit code cmd computes (%ERRORLEVEL% reads the variable first).
+rem Clear it before the call, then take the code from where it is unambiguous.
 
+set "ERRORLEVEL="
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0resolve-python.ps1" -Launch
 set "RC=%ERRORLEVEL%"
 if not "%RC%"=="0" pause
