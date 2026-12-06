@@ -101,6 +101,30 @@ def parse_hotkey(spec):
     return VK.get(key), mods
 
 
+def plugin_hotkey_arg():
+    return _arg_value("--plugin-hotkey")
+
+
+def pick_hotkey(cfg: dict) -> str:
+    """热键取哪一份：显式 --hotkey > f9.json 里用户自己改过的 > 插件页设置 > F9。
+
+    两个入口（插件页拉起、f9\\start-f9.bat）必须给出同一个键，所以插件页那份
+    设置由 --plugin-hotkey 传进来。但老用户在 f9.json 里手改过的 hotkey 仍然优先，
+    不然升一次级他设的键就被顶回 F9 了。f9.json 里正好是默认值 F9 的
+    不算「改过」，不参与优先级——否则插件页那份永远盖不过它。
+    """
+    explicit = (hotkey_arg() or "").strip()
+    if explicit:
+        return explicit
+    saved = str(cfg.get("hotkey") or "").strip()
+    if saved and saved.upper() != DEFAULTS["hotkey"].upper():
+        return saved
+    from_page = (plugin_hotkey_arg() or "").strip()
+    if from_page:
+        return from_page
+    return DEFAULTS["hotkey"]
+
+
 def hotkey_arg():
     return _arg_value("--hotkey")
 
@@ -320,7 +344,7 @@ def main() -> int:
     if "--probe" in sys.argv:
         return probe(cfg)
 
-    name = hotkey_arg() or str(cfg.get("hotkey") or "F9")
+    name = pick_hotkey(cfg)
     vk, mods = parse_hotkey(name)
     if vk is None:
         print(f"不认识的热键：{name}", file=sys.stderr)

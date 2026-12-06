@@ -172,11 +172,47 @@ try {
   } else {
     New-Item -ItemType Directory -Path $Data -Force | Out-Null
   }
+  # f9\ (program dir) must end up with no f9.json / f9.log left in it: anything
+  # there is a file the host cannot account for at uninstall time, and it stops the
+  # whole uninstall until the user answers who owns it. Two cases:
+  #   data\f9 does not have that name -> move it over, old users keep their settings
+  #   data\f9 already has that name   -> do not overwrite and do not just delete:
+  #                                      both copies are somebody's real settings
+  #                                      or log. Archive the program-dir one under
+  #                                      data\f9\legacy\ with a timestamp, and only
+  #                                      remove the original once the archive copy is
+  #                                      confirmed on disk. A failed archive leaves
+  #                                      the original where it was and says so.
+  $legacy = Join-Path $Data "legacy"
   foreach ($f in @("f9.json", "f9.log")) {
     $old = Join-Path $root $f
+    if (-not (Test-Path -LiteralPath $old -PathType Leaf)) { continue }
     $new = Join-Path $Data $f
-    if ((Test-Path -LiteralPath $old -PathType Leaf) -and -not (Test-Path -LiteralPath $new)) {
-      Move-Item -LiteralPath $old -Destination $new -Force -ErrorAction SilentlyContinue
+    if (-not (Test-Path -LiteralPath $new)) {
+      try {
+        Copy-Item -LiteralPath $old -Destination $new -Force -ErrorAction Stop
+        if (-not (Test-Path -LiteralPath $new -PathType Leaf)) { throw "copy did not land" }
+        Remove-Item -LiteralPath $old -Force -ErrorAction Stop
+      } catch {
+        Write-Host "[ear] could not move old $f into data\f9, left it alone: $($_.Exception.Message)"
+      }
+      continue
+    }
+    try {
+      if (-not (Test-Path -LiteralPath $legacy -PathType Container)) {
+        New-Item -ItemType Directory -Path $legacy -Force | Out-Null
+      }
+      $stamp = (Get-Date).ToString("yyyyMMdd-HHmmss")
+      $dest = Join-Path $legacy ($f + "." + $stamp)
+      if (Test-Path -LiteralPath $dest) {
+        $dest = Join-Path $legacy ($f + "." + $stamp + "-" + [guid]::NewGuid().ToString("N").Substring(0, 6))
+      }
+      Copy-Item -LiteralPath $old -Destination $dest -Force -ErrorAction Stop
+      if (-not (Test-Path -LiteralPath $dest -PathType Leaf)) { throw "archive copy did not land" }
+      Remove-Item -LiteralPath $old -Force -ErrorAction Stop
+      Write-Host "[ear] old $f clashed with data\f9, archived to $dest"
+    } catch {
+      Write-Host "[ear] could not archive old $f, left it alone: $($_.Exception.Message)"
     }
   }
 
@@ -184,7 +220,19 @@ try {
   # Keep the helper from dropping __pycache__ into the program dir, which the host
   # would then report as a file it cannot account for on uninstall.
   $env:PYTHONDONTWRITEBYTECODE = "1"
+  # The hotkey saved on the plugin page lives in data\config.json as f9_hotkey.
+  # The plugin's own spawn passes it down as --plugin-hotkey; this launcher has to
+  # read that same field, otherwise a key changed on the page is honoured when the
+  # plugin starts the helper and silently ignored when start-f9.bat does. The value
+  # is narrowed to [A-Za-z0-9+] before it goes anywhere near a command line.
+  $hkArg = ""
+  $pc = Read-Config $Config
+  if ($pc -and ($pc.PSObject.Properties.Name -contains "f9_hotkey")) {
+    $hk = [string]$pc.f9_hotkey
+    if ($hk -match '^[A-Za-z0-9+]{1,32}$') { $hkArg = $hk }
+  }
   $argLine = (Quote-Arg $script) + ' --data-dir ' + (Quote-Arg $Data)
+  if ($hkArg) { $argLine += ' --plugin-hotkey ' + (Quote-Arg $hkArg) }
   Start-Process -FilePath $exe -ArgumentList $argLine -WindowStyle Hidden
   exit 0
 } catch {

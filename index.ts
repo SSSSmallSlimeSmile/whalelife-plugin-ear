@@ -533,15 +533,42 @@ export async function apply(ctx: Context) {
    *  配置里那个 log 字段记的是绝对路径，搬完是死路径，顺手删掉。 */
   const migrateF9Data = () => {
     const moved: string[] = [];
+    const archived: string[] = [];
+    const failed: string[] = [];
     try {
       mkdirSync(f9Data, { recursive: true });
     } catch (error: any) {
       return { moved, error: error?.message ?? String(error) };
     }
+    const legacy = join(f9Data, "legacy");
     for (const name of ["f9.json", "f9.log"]) {
       const from = join(HERE, "f9", name);
+      if (!existsSync(from)) continue;
       const to = join(f9Data, name);
-      if (!existsSync(from) || existsSync(to)) continue;
+      // data/f9 里已经有同名文件时不能覆盖，也不能就这么把它留在程序目录：
+      // 留一份在那儿，卸载预览就问“这个文件是谁的”，答不上来就卸不掉。
+      // 两份都是真实设置或日志，所以另名归档到 data/f9/legacy/，
+      // 确认归档那份真的落地了才删原件；失败就原样留着并报一句。
+      if (existsSync(to)) {
+        try {
+          mkdirSync(legacy, { recursive: true });
+          // 时间戳用本地时间，跟 f9\\resolve-python.ps1 那条路一致（同一个文件名格式），
+          // 不然同一台机器上两个入口归档出来的名字差八小时，看着像两个人干的。
+          const d = new Date();
+          const pad = (n: number) => String(n).padStart(2, "0");
+          const stamp = `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
+          let dest = join(legacy, `${name}.${stamp}`);
+          if (existsSync(dest)) dest = join(legacy, `${name}.${stamp}-${Math.random().toString(16).slice(2, 8)}`);
+          copyFileSync(from, dest);
+          if (!existsSync(dest)) throw new Error("归档没有落地");
+          unlinkSync(from);
+          archived.push(name);
+        } catch (error: any) {
+          failed.push(name);
+          ctx.logger.warn(`F9 旧文件归档失败，仍留在程序目录：${from} —— ${error?.message ?? error}`);
+        }
+        continue;
+      }
       try {
         if (name === "f9.json") {
           const old = JSON.parse(readFileSync(from, "utf8").replace(/^\uFEFF/, ""));
@@ -550,14 +577,17 @@ export async function apply(ctx: Context) {
         } else {
           copyFileSync(from, to);
         }
+        if (!existsSync(to)) throw new Error("复制没有落地");
         unlinkSync(from);
         moved.push(name);
       } catch (error: any) {
+        failed.push(name);
         ctx.logger.warn(`F9 旧文件搬不动：${from} —— ${error?.message ?? error}`);
       }
     }
     if (moved.length) ctx.logger.info("F9 数据已搬到 data/f9：" + moved.join("、"));
-    return { moved };
+    if (archived.length) ctx.logger.info("F9 旧文件与 data/f9 同名，已归档到 legacy：" + archived.join("、"));
+    return { moved, archived, failed };
   };
 
   /** python.exe → 同目录 pythonw.exe；找不到就退回原样。 */
@@ -579,7 +609,7 @@ export async function apply(ctx: Context) {
     if (mig.error) return { ok: false, reason: "建不了数据目录：" + mig.error };
     const exe = f9Interpreter();
     try {
-      const c = spawn(exe, [f9Script, "--hotkey", cfg.f9_hotkey || "F9", "--data-dir", f9Data], {
+      const c = spawn(exe, [f9Script, "--plugin-hotkey", cfg.f9_hotkey || "F9", "--data-dir", f9Data], {
         cwd: join(HERE, "f9"),
         windowsHide: true,
         stdio: ["ignore", "ignore", "pipe"],
