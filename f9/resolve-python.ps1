@@ -85,12 +85,54 @@ function Normalize-Hotkey([string]$Value) {
 # file behind. If the next pass only tests existence, it archives the good
 # original away and the helper then reads the fragment and falls back to
 # defaults -- which looks exactly like "my settings were reset".
+function Test-StrictJson([string]$Text) {
+  # PowerShell 5.1's ConvertFrom-Json is looser than JSON: it takes bare keys,
+  # single-quoted values and trailing commas. Node and Python reject those, so a
+  # file only PowerShell can read must not be treated as a good config -- else a
+  # fragment passes here, the real original gets archived, helper falls back.
+  $t = $Text.Trim()
+  if ($t.Length -lt 2) { return $false }
+  if ($t[0] -ne [char]0x7B -or $t[$t.Length - 1] -ne [char]0x7D) { return $false }
+  $n = $t.Length
+  $i = 0
+  $inStr = $false
+  $esc = $false
+  while ($i -lt $n) {
+    $c = $t[$i]
+    if ($inStr) {
+      if ($esc) { $esc = $false }
+      elseif ($c -eq [char]0x5C) { $esc = $true }
+      elseif ($c -eq [char]0x22) { $inStr = $false }
+    } else {
+      if ($c -eq [char]0x27) { return $false }
+      if ($c -eq [char]0x22) { $inStr = $true }
+      elseif ($c -eq [char]0x3A) {
+        $j = $i - 1
+        while ($j -ge 0 -and [char]::IsWhiteSpace($t[$j])) { $j-- }
+        if ($j -lt 0 -or $t[$j] -ne [char]0x22) { return $false }
+      }
+      elseif ($c -eq [char]0x2C) {
+        $j = $i + 1
+        while ($j -lt $n -and [char]::IsWhiteSpace($t[$j])) { $j++ }
+        if ($j -lt $n -and ($t[$j] -eq [char]0x7D -or $t[$j] -eq [char]0x5D)) { return $false }
+      }
+      elseif ($c -eq [char]0x2F -and $i + 1 -lt $n -and ($t[$i + 1] -eq [char]0x2F -or $t[$i + 1] -eq [char]0x2A)) {
+        return $false
+      }
+    }
+    $i++
+  }
+  if ($inStr) { return $false }
+  return $true
+}
+
 function Test-UsableData([string]$Path, [string]$Name) {
   if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $false }
   try {
     if ($Name -eq "f9.json") {
       $raw = Get-Content -LiteralPath $Path -Raw -Encoding UTF8
       if ([string]::IsNullOrWhiteSpace($raw)) { return $false }
+      if (-not (Test-StrictJson $raw)) { return $false }
       $obj = $raw | ConvertFrom-Json -ErrorAction Stop
       # Arrays / strings / numbers all parse fine, but the helper only accepts a dict.
       # Accepting them here would let a fragment pass as a good file.
