@@ -92,7 +92,9 @@ function Test-UsableData([string]$Path, [string]$Name) {
       $raw = Get-Content -LiteralPath $Path -Raw -Encoding UTF8
       if ([string]::IsNullOrWhiteSpace($raw)) { return $false }
       $obj = $raw | ConvertFrom-Json -ErrorAction Stop
-      return ($null -ne $obj)
+      # Arrays / strings / numbers all parse fine, but the helper only accepts a dict.
+      # Accepting them here would let a fragment pass as a good file.
+      return ($obj -is [System.Management.Automation.PSCustomObject])
     }
     return ((Get-Item -LiteralPath $Path -Force).Length -gt 0)
   } catch { return $false }
@@ -376,7 +378,7 @@ try {
     if (Test-Path -LiteralPath $Config -PathType Leaf) {
       Write-Host "[ear] could not parse config.json; the helper will use its own hotkey setting"
     } else {
-      # 首次安装就是这种：没有 config.json 不算出错，但也不能一声不吭。
+      # Fresh install lands here: missing config.json is not an error, but stay quiet either.
       Write-Host "[ear] no config.json yet; the helper will use its own hotkey setting"
     }
   } elseif ($pc.PSObject.Properties.Name -contains "f9_hotkey") {

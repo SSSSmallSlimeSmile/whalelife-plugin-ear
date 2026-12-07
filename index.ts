@@ -624,7 +624,9 @@ export async function apply(ctx: Context) {
       try {
         if (name === "f9.json") {
           const v = JSON.parse(readFileSync(path, "utf8").replace(/^\uFEFF/, ""));
-          return !!v && typeof v === "object";
+          // 数组、字符串也能被 typeof 判成 object / 可解析，但 helper 只认字典；
+          // 这里放宽就等于把残片当完好件，原件会被归档走。
+          return !!v && typeof v === "object" && !Array.isArray(v);
         }
         return statSync(path).size > 0;
       } catch {
