@@ -8,11 +8,11 @@
 import type { Context } from "../../core/context.ts";
 import { execFile, spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { mkdir, writeFile } from "node:fs/promises";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, truncateSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { closeSync, constants, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, truncateSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import { readBody, renderPage, sanitize } from "./ui.ts";
+import { normalizeHotkey, readBody, renderPage, sanitize } from "./ui.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 
@@ -529,8 +529,42 @@ export async function apply(ctx: Context) {
   let f9Child: ReturnType<typeof spawn> | null = null;
   let f9StartedAt = 0;
 
+  /** 迁移只许一个入口做。两个入口（插件页、f9\\start-f9.bat）同时跑时，
+   *  「先查存在再写」没有排他保证：两边都过了检查，就写同一个目标，
+   *  而 copyFile -Force 是覆盖式的，两败俱伤。
+   *
+   *  用 data/f9/.migrate.lock 排他创建当锁；抢不到就这次跳过，原件留着，
+   *  下次还会迁——比两边一起动手安全。锁超过 60 秒算陈旧（进程被杀留下的）。 */
+  const MIGRATE_LOCK = join(f9Data, ".migrate.lock");
+  const acquireMigrateLock = (): number | null => {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        return openSync(MIGRATE_LOCK, "wx");
+      } catch (error: any) {
+        if (error?.code !== "EEXIST") throw error;
+        try {
+          if (Date.now() - statSync(MIGRATE_LOCK).mtimeMs > 60_000) {
+            unlinkSync(MIGRATE_LOCK);
+            continue;
+          }
+        } catch {
+          continue;
+        }
+        return null;
+      }
+    }
+    return null;
+  };
+
   /** 把旧位置（f9/f9.json、f9/f9.log）搬到 data/f9 下，老用户不用重新设置。
-   *  配置里那个 log 字段记的是绝对路径，搬完是死路径，顺手删掉。 */
+   *  配置里那个 log 字段记的是绝对路径，搬完是死路径，顺手删掉。
+   *
+   *  三条纪律：
+   *   - 一把锁，两个入口同一时刻只有一个能迁
+   *   - 归档目标排他创建（COPYFILE_EXCL），撞名换名重试，绝不覆盖别人那份归档
+   *   - 首次迁移先写同目录临时文件、确认落地再 rename 发布：写一半失败只留一个
+   *     .tmp 残片（会被清掉），不会留下半份「正式配置」——那种残片下次会被当真，
+   *     把好的原件归档走，用户原设置就没了。 */
   const migrateF9Data = () => {
     const moved: string[] = [];
     const archived: string[] = [];
@@ -538,52 +572,102 @@ export async function apply(ctx: Context) {
     try {
       mkdirSync(f9Data, { recursive: true });
     } catch (error: any) {
-      return { moved, error: error?.message ?? String(error) };
+      return { moved, archived, failed, error: error?.message ?? String(error) };
+    }
+    let lock: number | null;
+    try {
+      lock = acquireMigrateLock();
+    } catch (error: any) {
+      return { moved, archived, failed, error: error?.message ?? String(error) };
+    }
+    if (lock === null) {
+      ctx.logger.info("另一个入口正在迁移 F9 配置，这次跳过，原件留着下次再迁");
+      return { moved, archived, failed, skipped: true };
     }
     const legacy = join(f9Data, "legacy");
-    for (const name of ["f9.json", "f9.log"]) {
-      const from = join(HERE, "f9", name);
-      if (!existsSync(from)) continue;
-      const to = join(f9Data, name);
-      // data/f9 里已经有同名文件时不能覆盖，也不能就这么把它留在程序目录：
-      // 留一份在那儿，卸载预览就问“这个文件是谁的”，答不上来就卸不掉。
-      // 两份都是真实设置或日志，所以另名归档到 data/f9/legacy/，
-      // 确认归档那份真的落地了才删原件；失败就原样留着并报一句。
-      if (existsSync(to)) {
+    const stampOf = () => {
+      // 时间戳用本地时间，跟 f9\resolve-python.ps1 那条路一致（同一个文件名格式），
+      // 不然同一台机器上两个入口归档出来的名字差八小时，看着像两个人干的。
+      const d = new Date();
+      const pad = (n: number) => String(n).padStart(2, "0");
+      return `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
+    };
+    /** 排他归档：目标已存在就换个名字再来，永不覆盖别人那份。 */
+    const archiveExclusive = (from: string, name: string): string => {
+      mkdirSync(legacy, { recursive: true });
+      const stamp = stampOf();
+      for (let attempt = 0; attempt < 5; attempt++) {
+        const suffix = attempt === 0 ? "" : `-${Math.random().toString(16).slice(2, 8)}`;
+        const dest = join(legacy, `${name}.${stamp}${suffix}`);
         try {
-          mkdirSync(legacy, { recursive: true });
-          // 时间戳用本地时间，跟 f9\\resolve-python.ps1 那条路一致（同一个文件名格式），
-          // 不然同一台机器上两个入口归档出来的名字差八小时，看着像两个人干的。
-          const d = new Date();
-          const pad = (n: number) => String(n).padStart(2, "0");
-          const stamp = `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
-          let dest = join(legacy, `${name}.${stamp}`);
-          if (existsSync(dest)) dest = join(legacy, `${name}.${stamp}-${Math.random().toString(16).slice(2, 8)}`);
-          copyFileSync(from, dest);
-          if (!existsSync(dest)) throw new Error("归档没有落地");
-          unlinkSync(from);
-          archived.push(name);
+          copyFileSync(from, dest, constants.COPYFILE_EXCL);
+          return dest;
         } catch (error: any) {
+          if (error?.code !== "EEXIST") throw error;
+        }
+      }
+      throw new Error("归档换了 5 个名字都撞上了");
+    };
+    try {
+      for (const name of ["f9.json", "f9.log"]) {
+        const from = join(HERE, "f9", name);
+        if (!existsSync(from)) continue;
+        const to = join(f9Data, name);
+        if (existsSync(to)) {
+          // data/f9 里已经有同名文件：不能覆盖，也不能把它留在程序目录——
+          // 留一份在那儿，卸载预览就问「这个文件是谁的」，答不上来就卸不掉。
+          try {
+            const dest = archiveExclusive(from, name);
+            if (!existsSync(dest)) throw new Error("归档没有落地");
+            unlinkSync(from);
+            archived.push(name);
+          } catch (error: any) {
+            failed.push(name);
+            ctx.logger.warn(`F9 旧文件归档失败，仍留在程序目录：${from} —— ${error?.message ?? error}`);
+          }
+          continue;
+        }
+        const tmp = join(f9Data, `.${name}.tmp-${Math.random().toString(16).slice(2, 8)}`);
+        try {
+          if (name === "f9.json") {
+            const old = JSON.parse(readFileSync(from, "utf8").replace(/^\uFEFF/, ""));
+            delete old.log;
+            writeFileSync(tmp, JSON.stringify(old, null, 2) + "\n", "utf8");
+          } else {
+            copyFileSync(from, tmp);
+          }
+          if (!existsSync(tmp) || statSync(tmp).size === 0) throw new Error("临时文件没写成");
+          // 同目录内 rename 是原子的；Windows 上目标已存在会抛，不覆盖。
+          renameSync(tmp, to);
+          unlinkSync(from);
+          moved.push(name);
+        } catch (error: any) {
+          try { unlinkSync(tmp); } catch {}
+          if (!existsSync(from)) {
+            // 另一个入口在我们写临时文件的这会儿把原件搬走了——不重复处理
+            failed.push(name);
+            ctx.logger.warn(`F9 旧文件 ${name} 迁移到一半被另一个入口接手，原件已不在了`);
+            continue;
+          }
+          if (existsSync(to)) {
+            // 目标被抢先发布，退到归档分支
+            try {
+              const dest = archiveExclusive(from, name);
+              unlinkSync(from);
+              archived.push(name);
+            } catch (inner: any) {
+              failed.push(name);
+              ctx.logger.warn(`F9 旧文件归档失败，仍留在程序目录：${from} —— ${inner?.message ?? inner}`);
+            }
+            continue;
+          }
           failed.push(name);
-          ctx.logger.warn(`F9 旧文件归档失败，仍留在程序目录：${from} —— ${error?.message ?? error}`);
+          ctx.logger.warn(`F9 旧文件搬不动：${from} —— ${error?.message ?? error}`);
         }
-        continue;
       }
-      try {
-        if (name === "f9.json") {
-          const old = JSON.parse(readFileSync(from, "utf8").replace(/^\uFEFF/, ""));
-          delete old.log;
-          writeFileSync(to, JSON.stringify(old, null, 2) + "\n", "utf8");
-        } else {
-          copyFileSync(from, to);
-        }
-        if (!existsSync(to)) throw new Error("复制没有落地");
-        unlinkSync(from);
-        moved.push(name);
-      } catch (error: any) {
-        failed.push(name);
-        ctx.logger.warn(`F9 旧文件搬不动：${from} —— ${error?.message ?? error}`);
-      }
+    } finally {
+      try { closeSync(lock); } catch {}
+      try { unlinkSync(MIGRATE_LOCK); } catch {}
     }
     if (moved.length) ctx.logger.info("F9 数据已搬到 data/f9：" + moved.join("、"));
     if (archived.length) ctx.logger.info("F9 旧文件与 data/f9 同名，已归档到 legacy：" + archived.join("、"));
@@ -609,7 +693,12 @@ export async function apply(ctx: Context) {
     if (mig.error) return { ok: false, reason: "建不了数据目录：" + mig.error };
     const exe = f9Interpreter();
     try {
-      const c = spawn(exe, [f9Script, "--plugin-hotkey", cfg.f9_hotkey || "F9", "--data-dir", f9Data], {
+      // 热键校验在这里只降级不拒绝：配置写坏了她还得能用（用 F9），
+  // 但要在日志和状态里说清楚，不能悄悄换键。保存那一头是严格拒的。
+  const savedHotkey = normalizeHotkey(cfg.f9_hotkey);
+  if (!savedHotkey) ctx.logger.warn(`F9 热键写法不认识：${JSON.stringify(cfg.f9_hotkey)}，这次按 F9 起`);
+  const hotkey = savedHotkey ?? "F9";
+  const c = spawn(exe, [f9Script, "--plugin-hotkey", hotkey, "--data-dir", f9Data], {
         cwd: join(HERE, "f9"),
         windowsHide: true,
         stdio: ["ignore", "ignore", "pipe"],

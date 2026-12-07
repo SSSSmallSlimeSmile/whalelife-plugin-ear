@@ -59,6 +59,49 @@ function Read-Config([string]$Path) {
   } catch { return $null }
 }
 
+# Same hotkey grammar as ui.ts / index.ts: optional modifiers (no repeats),
+# then exactly one key. Anything else is rejected rather than guessed at.
+#   "F9+F10"        -> null (two keys)
+#   "Ctrl+Ctrl+F9"  -> null (repeated modifier)
+#   "Bogus+F9"      -> null (unknown modifier)
+#   " ctrl + f9 "   -> CTRL+F9
+function Normalize-Hotkey([string]$Value) {
+  if ([string]::IsNullOrWhiteSpace($Value)) { return $null }
+  $t = ($Value -replace '\s', '').ToUpperInvariant()
+  if ($t -notmatch '^(?:(?:CTRL|ALT|SHIFT|WIN)\+)*(?:F[1-9]|F1[0-2]|[A-Z]|[0-9])$') { return $null }
+  $parts = $t.Split('+')
+  if ($parts.Count -gt 1) {
+    $mods = $parts[0..($parts.Count - 2)]
+    if (@($mods | Sort-Object -Unique).Count -ne $mods.Count) { return $null }
+  }
+  return $t
+}
+
+# Copy a program-dir leftover into data\f9\legacy under a unique name, then
+# remove the original. Copies are exclusive (the third argument says do not
+# overwrite): if the name is taken, try another. Overwriting a previous
+# archive would quietly destroy somebody's real settings.
+function Archive-Old([string]$Old, [string]$Name, [string]$Legacy) {
+  if (-not (Test-Path -LiteralPath $Legacy -PathType Container)) {
+    New-Item -ItemType Directory -Path $Legacy -Force | Out-Null
+  }
+  $stamp = (Get-Date).ToString("yyyyMMdd-HHmmss")
+  $dest = $null
+  for ($n = 0; $n -lt 5; $n++) {
+    $suffix = if ($n -eq 0) { "" } else { "-" + [guid]::NewGuid().ToString("N").Substring(0, 6) }
+    $try = Join-Path $Legacy ($Name + "." + $stamp + $suffix)
+    try {
+      [System.IO.File]::Copy($Old, $try, $false)
+      $dest = $try
+      break
+    } catch [System.IO.IOException] { continue }
+  }
+  if (-not $dest) { throw "5 archive names all collided" }
+  if (-not (Test-Path -LiteralPath $dest -PathType Leaf)) { throw "archive copy did not land" }
+  Remove-Item -LiteralPath $Old -Force -ErrorAction Stop
+  return $dest
+}
+
 function Resolve-Interpreter([string]$ConfigPath) {
   # 1. environment variable, read raw: no cmd parsing in between.
   # An embedded quote cannot be a real path, and deliberately is not "repaired"
@@ -183,36 +226,77 @@ try {
   #                                      remove the original once the archive copy is
   #                                      confirmed on disk. A failed archive leaves
   #                                      the original where it was and says so.
-  $legacy = Join-Path $Data "legacy"
-  foreach ($f in @("f9.json", "f9.log")) {
-    $old = Join-Path $root $f
-    if (-not (Test-Path -LiteralPath $old -PathType Leaf)) { continue }
-    $new = Join-Path $Data $f
-    if (-not (Test-Path -LiteralPath $new)) {
-      try {
-        Copy-Item -LiteralPath $old -Destination $new -Force -ErrorAction Stop
-        if (-not (Test-Path -LiteralPath $new -PathType Leaf)) { throw "copy did not land" }
-        Remove-Item -LiteralPath $old -Force -ErrorAction Stop
-      } catch {
-        Write-Host "[ear] could not move old $f into data\f9, left it alone: $($_.Exception.Message)"
-      }
-      continue
-    }
+  # One entry point at a time. The plugin page and this launcher can both be
+  # running; check-then-write gives no exclusivity, and a forced copy overwrites
+  # -- both passing the check means they wreck each other's work. Take an
+  # exclusive lock file; if someone else holds it, skip this pass and leave the
+  # originals alone; they get migrated next time. A lock older than 60 seconds
+  # is stale (left behind by a process that was killed).
+  $lock = Join-Path $Data ".migrate.lock"
+  $lockStream = $null
+  for ($i = 0; $i -lt 2; $i++) {
     try {
-      if (-not (Test-Path -LiteralPath $legacy -PathType Container)) {
-        New-Item -ItemType Directory -Path $legacy -Force | Out-Null
+      $lockStream = [System.IO.File]::Open($lock, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+      break
+    } catch [System.IO.IOException] {
+      try {
+        if (((Get-Item -LiteralPath $lock -Force).LastWriteTimeUtc).AddSeconds(60) -lt [DateTime]::UtcNow) {
+          Remove-Item -LiteralPath $lock -Force -ErrorAction Stop
+          continue
+        }
+      } catch { continue }
+      break
+    }
+  }
+  if (-not $lockStream) {
+    Write-Host "[ear] another entry point is migrating F9 config right now; skipping this pass"
+  } else {
+    try {
+      $legacy = Join-Path $Data "legacy"
+      foreach ($f in @("f9.json", "f9.log")) {
+        $old = Join-Path $root $f
+        if (-not (Test-Path -LiteralPath $old -PathType Leaf)) { continue }
+        $new = Join-Path $Data $f
+        if (-not (Test-Path -LiteralPath $new)) {
+          # Publish via a temp file in the same directory: write, confirm, then
+          # Move (atomic on one volume; Move refuses to overwrite). A half-written
+          # temp never becomes a real config that the next pass would treat as
+          # authoritative and archive the good original away.
+          $tmp = Join-Path $Data ("." + $f + ".tmp-" + [guid]::NewGuid().ToString("N").Substring(0, 6))
+          try {
+            [System.IO.File]::Copy($old, $tmp, $false)
+            if (-not (Test-Path -LiteralPath $tmp -PathType Leaf)) { throw "temp file did not land" }
+            [System.IO.File]::Move($tmp, $new)
+            Remove-Item -LiteralPath $old -Force -ErrorAction Stop
+          } catch {
+            if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+            if (-not (Test-Path -LiteralPath $old -PathType Leaf)) {
+              Write-Host "[ear] old $f was taken by the other entry point mid-migration; nothing to do"
+              continue
+            }
+            if (Test-Path -LiteralPath $new) {
+              try {
+                $dest = Archive-Old $old $f $legacy
+                Write-Host "[ear] old $f clashed with data\f9, archived to $dest"
+              } catch {
+                Write-Host "[ear] could not archive old $f, left it alone: $($_.Exception.Message)"
+              }
+              continue
+            }
+            Write-Host "[ear] could not move old $f into data\f9, left it alone: $($_.Exception.Message)"
+          }
+          continue
+        }
+        try {
+          $dest = Archive-Old $old $f $legacy
+          Write-Host "[ear] old $f clashed with data\f9, archived to $dest"
+        } catch {
+          Write-Host "[ear] could not archive old $f, left it alone: $($_.Exception.Message)"
+        }
       }
-      $stamp = (Get-Date).ToString("yyyyMMdd-HHmmss")
-      $dest = Join-Path $legacy ($f + "." + $stamp)
-      if (Test-Path -LiteralPath $dest) {
-        $dest = Join-Path $legacy ($f + "." + $stamp + "-" + [guid]::NewGuid().ToString("N").Substring(0, 6))
-      }
-      Copy-Item -LiteralPath $old -Destination $dest -Force -ErrorAction Stop
-      if (-not (Test-Path -LiteralPath $dest -PathType Leaf)) { throw "archive copy did not land" }
-      Remove-Item -LiteralPath $old -Force -ErrorAction Stop
-      Write-Host "[ear] old $f clashed with data\f9, archived to $dest"
-    } catch {
-      Write-Host "[ear] could not archive old $f, left it alone: $($_.Exception.Message)"
+    } finally {
+      $lockStream.Dispose()
+      Remove-Item -LiteralPath $lock -Force -ErrorAction SilentlyContinue
     }
   }
 
@@ -227,11 +311,22 @@ try {
   # is narrowed to [A-Za-z0-9+] before it goes anywhere near a command line.
   $hkArg = ""
   $pc = Read-Config $Config
-  if ($pc -and ($pc.PSObject.Properties.Name -contains "f9_hotkey")) {
-    $hk = [string]$pc.f9_hotkey
-    if ($hk -match '^[A-Za-z0-9+]{1,32}$') { $hkArg = $hk }
-  }
-  $argLine = (Quote-Arg $script) + ' --data-dir ' + (Quote-Arg $Data)
+  if (-not $pc) {
+    # The plugin page keeps the last value it had in memory when config.json is
+    # unreadable; this launcher has no memory to fall back on. Say so instead of
+    # pretending it read a key, and let the helper pick from f9.json / default.
+    if (Test-Path -LiteralPath $Config -PathType Leaf) {
+      Write-Host "[ear] could not parse config.json; the helper will use its own hotkey setting"
+    }
+  } elseif ($pc.PSObject.Properties.Name -contains "f9_hotkey") {
+    $rawHk = [string]$pc.f9_hotkey
+    $hk = Normalize-Hotkey $rawHk
+    if ($hk) {
+      $hkArg = $hk
+    } elseif (-not [string]::IsNullOrWhiteSpace($rawHk)) {
+      Write-Host "[ear] f9_hotkey is not a hotkey this launcher understands, ignored: $rawHk"
+    }
+  }  $argLine = (Quote-Arg $script) + ' --data-dir ' + (Quote-Arg $Data)
   if ($hkArg) { $argLine += ' --plugin-hotkey ' + (Quote-Arg $hkArg) }
   Start-Process -FilePath $exe -ArgumentList $argLine -WindowStyle Hidden
   exit 0

@@ -90,15 +90,36 @@ MODS = {"CTRL": 0x0002, "ALT": 0x0001, "SHIFT": 0x0004, "WIN": 0x0008}
 
 
 def parse_hotkey(spec):
-    parts = [p.strip().upper() for p in str(spec or "F9").replace(" ", "").split("+") if p.strip()]
+    """只认「修饰键 + 一个键」，修饰键不许重复。
+
+    以前是宽松解析：`F9+F10` 取最后一个、`Ctrl+Ctrl+F9` 把重复的合并、
+    `Bogus+F9` 把不认识的那段忽略掉——注册上去的键跟用户写的不是同一个，
+    而屏幕上什么都不说。现在认不出就返回 (None, 0)，由调用方明确拒掉。
+    """
+    raw_parts = str(spec or "").replace(" ", "").split("+")
+    # 空段也算写错：Ctrl++F9 是明显的笔误，不能悄悄当成 Ctrl+F9。
+    if any(not p.strip() for p in raw_parts):
+        return None, 0
+    parts = [p.strip().upper() for p in raw_parts]
+    if not parts:
+        return None, 0
     mods = 0
-    key = ""
+    seen = set()
+    keys = []
     for p in parts:
         if p in MODS:
+            if p in seen:
+                return None, 0
+            seen.add(p)
             mods |= MODS[p]
         else:
-            key = p
-    return VK.get(key), mods
+            keys.append(p)
+    if len(keys) != 1:
+        return None, 0
+    vk = VK.get(keys[0])
+    if vk is None:
+        return None, 0
+    return vk, mods
 
 
 def plugin_hotkey_arg():
@@ -347,7 +368,11 @@ def main() -> int:
     name = pick_hotkey(cfg)
     vk, mods = parse_hotkey(name)
     if vk is None:
-        print(f"不认识的热键：{name}", file=sys.stderr)
+        print(
+            f"热键写法不认识：{name}（只认 F1–F12 这类单个键，前面可加 Ctrl/Alt/Shift/Win，修饰键不能重复，不能写两个键）",
+            file=sys.stderr,
+        )
+        log(f"hotkey {name} 写法不认识，没有注册", cfg)
         return 2
 
     mode, target, target_note = target_of(cfg)

@@ -123,6 +123,21 @@ export async function readBody(req: any): Promise<any> {
 }
 
 /** 只留白名单里的字段，数字钳制，布尔转真布尔，列表拆成数组。 */
+/** 热键只认「修饰键 + 一个键」这一种写法，修饰键不许重复。
+ *
+ *  以前是静默接受：`F9+F10` 只取最后一个键、`Ctrl+Ctrl+F9` 把重复修饰合并、
+ *  `Bogus+F9` 忽略不认识的那段照样接受——保存回执写「已保存」，实际用的却不是
+ *  用户以为的那个键。现在不认识就拒，不猜。index.ts 与 f9/resolve-python.ps1
+ *  用的是同一套规矩，三处要一起改。 */
+export function normalizeHotkey(value: unknown): string | null {
+  const text = String(value ?? "").replace(/\s+/g, "").toUpperCase();
+  if (!text) return null;
+  if (!/^(?:(?:CTRL|ALT|SHIFT|WIN)\+)*(?:F[1-9]|F1[0-2]|[A-Z]|[0-9])$/.test(text)) return null;
+  const mods = text.split("+").slice(0, -1);
+  if (new Set(mods).size !== mods.length) return null;
+  return text;
+}
+
 export function sanitize(input: any): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   if (!input || typeof input !== "object") return out;
@@ -130,6 +145,20 @@ export function sanitize(input: any): Record<string, unknown> {
     if (!(key in input)) continue;
     const value = (input as any)[key];
     const s: any = spec;
+    if (key === "f9_hotkey") {
+      const hot = normalizeHotkey(value);
+      if (!hot) {
+        throw new Error(
+          `热键写法不认识：${JSON.stringify(value)}（只认 F1–F12、单个字母或数字，前面可加 Ctrl/Alt/Shift/Win，修饰键不能重复）`,
+        );
+      }
+      // 比较时两边都过一遍归一，存储时用选项里那个字面值（"Ctrl+F10" 而不是 "CTRL+F10"），
+      // 页面回显才不会跟选项对不上。
+      const pick = (s.options as readonly any[]).find((o) => normalizeHotkey(typeof o === "string" ? o : o.value) === hot);
+      if (pick === undefined) throw new Error(`热键 ${hot} 不在可选列表里`);
+      out[key] = typeof pick === "string" ? pick : pick.value;
+      continue;
+    }
     if (s.kind === "number") {
       const n = Number(value);
       if (!Number.isFinite(n)) continue;
