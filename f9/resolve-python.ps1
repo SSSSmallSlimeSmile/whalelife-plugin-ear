@@ -81,6 +81,23 @@ function Normalize-Hotkey([string]$Value) {
 # remove the original. Copies are exclusive (the third argument says do not
 # overwrite): if the name is taken, try another. Overwriting a previous
 # archive would quietly destroy somebody's real settings.
+# "exists" is not "complete". A publish killed mid-copy leaves a truncated
+# file behind. If the next pass only tests existence, it archives the good
+# original away and the helper then reads the fragment and falls back to
+# defaults -- which looks exactly like "my settings were reset".
+function Test-UsableData([string]$Path, [string]$Name) {
+  if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $false }
+  try {
+    if ($Name -eq "f9.json") {
+      $raw = Get-Content -LiteralPath $Path -Raw -Encoding UTF8
+      if ([string]::IsNullOrWhiteSpace($raw)) { return $false }
+      $obj = $raw | ConvertFrom-Json -ErrorAction Stop
+      return ($null -ne $obj)
+    }
+    return ((Get-Item -LiteralPath $Path -Force).Length -gt 0)
+  } catch { return $false }
+}
+
 function Archive-Old([string]$Old, [string]$Name, [string]$Legacy) {
   if (-not (Test-Path -LiteralPath $Legacy -PathType Container)) {
     New-Item -ItemType Directory -Path $Legacy -Force | Out-Null
@@ -272,6 +289,20 @@ try {
       $old = Join-Path $root $f
       if (-not (Test-Path -LiteralPath $old -PathType Leaf)) { continue }
       $new = Join-Path $Data $f
+      if ((Test-Path -LiteralPath $new) -and -not (Test-UsableData $new $f)) {
+        # Clear the fragment first, otherwise the branch below treats it as a
+        # real config and archives the intact original into legacy.
+        # Cannot remove it -> do not start the helper; a fragment must never
+        # replace the user's real settings.
+        try {
+          Remove-Item -LiteralPath $new -Force -ErrorAction Stop
+          Write-Host "[ear] $f in data\f9 was a half-written leftover, removed it and re-publishing"
+        } catch {
+          $migFailed = $true
+          Write-Host "[ear] $f in data\f9 looks truncated and cannot be removed: $($_.Exception.Message)"
+          continue
+        }
+      }
       if (-not (Test-Path -LiteralPath $new)) {
         # Publish via a temp file in the same directory: write, confirm (exists and
         # not empty), then Move (File.Move refuses to overwrite, unlike Node's

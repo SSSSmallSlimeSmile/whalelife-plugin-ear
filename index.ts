@@ -8,7 +8,7 @@
 import type { Context } from "../../core/context.ts";
 import { execFile, spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { mkdir, writeFile } from "node:fs/promises";
-import { closeSync, constants, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, truncateSync, unlinkSync, utimesSync, writeFileSync, writeSync } from "node:fs";
+import { closeSync, constants, copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync, truncateSync, unlinkSync, utimesSync, writeFileSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -618,6 +618,20 @@ export async function apply(ctx: Context) {
       return `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
     };
     /** 排他归档：目标已存在就换个名字再来，永不覆盖别人那份。 */
+    // 目标"存在"不等于"完整"：上一次发布在复制途中被掐掉，会留下一份半截文件。
+    // 只按 exists 判，下次启动就会把好端端的原件归档走，helper 再读这份残片 → 设置看着像被重置。
+    const usableDataFile = (path: string, name: string): boolean => {
+      try {
+        if (name === "f9.json") {
+          const v = JSON.parse(readFileSync(path, "utf8").replace(/^\uFEFF/, ""));
+          return !!v && typeof v === "object";
+        }
+        return statSync(path).size > 0;
+      } catch {
+        return false;
+      }
+    };
+
     const archiveExclusive = (from: string, name: string): string => {
       mkdirSync(legacy, { recursive: true });
       const stamp = stampOf();
@@ -643,6 +657,18 @@ export async function apply(ctx: Context) {
         const from = join(HERE, "f9", name);
         if (!existsSync(from)) continue;
         const to = join(f9Data, name);
+        if (existsSync(to) && !usableDataFile(to, name)) {
+          // 先清残片再谈"目标已存在"，否则下面那一支会把完好的原件归档掉。
+          // 删不掉就别往下走：宁可这次不起，也不能拿残片顶掉原件。
+          try {
+            unlinkSync(to);
+            ctx.logger.warn(`data/f9 里的 ${name} 是上次没写完的残片，已清掉重来`);
+          } catch (error: any) {
+            failed.push(name);
+            ctx.logger.warn(`data/f9 里的 ${name} 看着是残片，又删不掉：${error?.message ?? error}`);
+            continue;
+          }
+        }
         if (existsSync(to)) {
           // data/f9 里已经有同名文件：不能覆盖，也不能把它留在程序目录——
           // 留一份在那儿，卸载预览就问「这个文件是谁的」，答不上来就卸不掉。
@@ -669,8 +695,16 @@ export async function apply(ctx: Context) {
           if (!existsSync(tmp) || statSync(tmp).size === 0) throw new Error("临时文件没写成");
           // 发布不能用 rename：Node 在 Windows 上 rename 会覆盖已存在的目标
           // （libuv 传的是 MOVEFILE_REPLACE_EXISTING）。两个入口撞上时，
-          // 后一个会悄悄盖掉前一个刚发布的文件。COPYFILE_EXCL 才是「有就失败」。
-          copyFileSync(tmp, to, constants.COPYFILE_EXCL);
+          // 后一个会悄悄盖掉前一个刚发布的文件。
+          // 硬链接是原子的：目标已存在就 EEXIST，而且不会出现「写了一半」的中间态。
+          // 只在同卷同目录内可用，不成就退回排他复制（那条会留下残片的可能，
+          // 由上面 usableDataFile 那一段兜住）。
+          try {
+            linkSync(tmp, to);
+          } catch (error: any) {
+            if (error?.code === "EEXIST") throw error;
+            copyFileSync(tmp, to, constants.COPYFILE_EXCL);
+          }
           unlinkSync(tmp);
           unlinkSync(from);
           moved.push(name);

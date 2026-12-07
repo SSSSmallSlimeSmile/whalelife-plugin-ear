@@ -21,6 +21,7 @@ import ctypes
 import io
 import json
 import os
+import re
 import sys
 import tempfile
 import time
@@ -71,14 +72,9 @@ VK = {
     # 这里不收就等于同一个值三种说法：页面能存、这里起不来。
     **{chr(c): c for c in range(0x41, 0x5B)},
     **{chr(c): c for c in range(0x30, 0x3A)},
-    "SCROLL": 0x91,
-    "PAUSE": 0x13,
-    "INSERT": 0x2D,
-    "HOME": 0x24,
-    "END": 0x23,
-    "PAGEUP": 0x21,
-    "PAGEDOWN": 0x22,
-    "CAPSLOCK": 0x14,
+    # 只留 F1–F12 与单个字母 / 数字：ui.ts 和 resolve-python.ps1 的式子本来就只收这些，
+    # 这里多收（HOME / PAUSE / INSERT …）就等于同一个值三种说法：页面存不进去、
+    # 手改 f9.json 却能起来，谁也不知道最终用的是哪个键。
 }
 
 user32 = ctypes.windll.user32
@@ -100,27 +96,29 @@ def parse_hotkey(spec):
     `Bogus+F9` 把不认识的那段忽略掉——注册上去的键跟用户写的不是同一个，
     而屏幕上什么都不说。现在认不出就返回 (None, 0)，由调用方明确拒掉。
     """
-    raw_parts = str(spec or "").replace(" ", "").split("+")
+    # 空格和制表符一起去掉：ui.ts / ps1 用的是 \s+，只删普通空格的话，
+    # "C<TAB>trl+F9" 页面能存、这里却判成认不出。
+    text = re.sub(r"\s+", "", str(spec or "")).upper()
+    if not text:
+        return None, 0
+    parts = text.split("+")
     # 空段也算写错：Ctrl++F9 是明显的笔误，不能悄悄当成 Ctrl+F9。
-    if any(not p.strip() for p in raw_parts):
+    if any(not p for p in parts):
         return None, 0
-    parts = [p.strip().upper() for p in raw_parts]
-    if not parts:
-        return None, 0
+    # 修饰键只能排在前面、最后一段必须是主键：F9+Ctrl 在另外两处都是拒的。
+    *head, last = parts
     mods = 0
     seen = set()
-    keys = []
-    for p in parts:
-        if p in MODS:
-            if p in seen:
-                return None, 0
-            seen.add(p)
-            mods |= MODS[p]
-        else:
-            keys.append(p)
-    if len(keys) != 1:
+    for p in head:
+        if p not in MODS:
+            return None, 0
+        if p in seen:
+            return None, 0
+        seen.add(p)
+        mods |= MODS[p]
+    if last in MODS:
         return None, 0
-    vk = VK.get(keys[0])
+    vk = VK.get(last)
     if vk is None:
         return None, 0
     return vk, mods
