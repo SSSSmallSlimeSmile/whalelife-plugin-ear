@@ -634,14 +634,24 @@ export async function apply(ctx: Context) {
       }
     };
 
-    const archiveExclusive = (from: string, name: string): string => {
+    // 只复制、不删。调用方确认返回后自己删原件。
+    // tag 标出"这份是被判定成残片的那份"，跟正常归档分开，翻 legacy 时认得出。
+    // 备份这动作不参与判定：判定本来只是"尽量"（PS 5.1 的 ConvertFrom-Json 比
+    // 标准宽，helper 是 Python、拒得更严），所以只要文件接下来会被删，就先备份。
+    // 最坏多一份用不上的副本，用户设置不会没。
+    const archiveExclusive = (from: string, name: string, tag?: string): string => {
       mkdirSync(legacy, { recursive: true });
       const stamp = stampOf();
+      const srcSize = statSync(from).size;
       for (let attempt = 0; attempt < 5; attempt++) {
         const suffix = attempt === 0 ? "" : `-${Math.random().toString(16).slice(2, 8)}`;
-        const dest = join(legacy, `${name}.${stamp}${suffix}`);
+        const dest = join(legacy, `${name}.${stamp}${tag ? `.${tag}` : ""}${suffix}`);
         try {
           copyFileSync(from, dest, constants.COPYFILE_EXCL);
+          // 复制同步返回不等于能放心删原件：目标没生成、或源非空而目标是 0 字节，
+          // 都说明这次备份不算数，原件得留着。
+          if (!existsSync(dest)) throw new Error("归档没有落地");
+          if (srcSize > 0 && statSync(dest).size === 0) throw new Error("归档文件是空的");
           return dest;
         } catch (error: any) {
           if (error?.code !== "EEXIST") throw error;
@@ -662,12 +672,15 @@ export async function apply(ctx: Context) {
         if (existsSync(to) && !usableDataFile(to, name)) {
           // 先清残片再谈"目标已存在"，否则下面那一支会把完好的原件归档掉。
           // 删不掉就别往下走：宁可这次不起，也不能拿残片顶掉原件。
+          // 删之前先无条件备份。判定可能是判宽的，真判错了，
+          // 用户还能从 legacy 里那份 .leftover 找回来。
           try {
+            const keep = archiveExclusive(to, name, "leftover");
             unlinkSync(to);
-            ctx.logger.warn(`data/f9 里的 ${name} 是上次没写完的残片，已清掉重来`);
+            ctx.logger.warn(`data/f9 里的 ${name} 是上次没写完的残片，已清掉重来（备份在 ${keep}）`);
           } catch (error: any) {
             failed.push(name);
-            ctx.logger.warn(`data/f9 里的 ${name} 看着是残片，又删不掉：${error?.message ?? error}`);
+            ctx.logger.warn(`data/f9 里的 ${name} 看着是残片，备份或删除没成，原件留着：${error?.message ?? error}`);
             continue;
           }
         }

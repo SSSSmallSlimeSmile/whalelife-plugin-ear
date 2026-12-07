@@ -142,15 +142,22 @@ function Test-UsableData([string]$Path, [string]$Name) {
   } catch { return $false }
 }
 
-function Archive-Old([string]$Old, [string]$Name, [string]$Legacy) {
+# $Tag marks why the copy was made (e.g. "leftover" = judged a fragment).
+# The backup does not depend on the judgement: that check is best-effort
+# (PowerShell 5.1 parses looser JSON than the Python helper accepts), so any
+# file about to be deleted is copied first. Worst case is one extra unused
+# copy in legacy; the user settings are never lost.
+function Archive-Old([string]$Old, [string]$Name, [string]$Legacy, [string]$Tag = "") {
   if (-not (Test-Path -LiteralPath $Legacy -PathType Container)) {
     New-Item -ItemType Directory -Path $Legacy -Force | Out-Null
   }
   $stamp = (Get-Date).ToString("yyyyMMdd-HHmmss")
+  $tagPart = if ($Tag) { "." + $Tag } else { "" }
+  $srcLen = (Get-Item -LiteralPath $Old -Force).Length
   $dest = $null
   for ($n = 0; $n -lt 5; $n++) {
     $suffix = if ($n -eq 0) { "" } else { "-" + [guid]::NewGuid().ToString("N").Substring(0, 6) }
-    $try = Join-Path $Legacy ($Name + "." + $stamp + $suffix)
+    $try = Join-Path $Legacy ($Name + "." + $stamp + $tagPart + $suffix)
     try {
       [System.IO.File]::Copy($Old, $try, $false)
       $dest = $try
@@ -159,6 +166,7 @@ function Archive-Old([string]$Old, [string]$Name, [string]$Legacy) {
   }
   if (-not $dest) { throw "5 archive names all collided" }
   if (-not (Test-Path -LiteralPath $dest -PathType Leaf)) { throw "archive copy did not land" }
+  if ($srcLen -gt 0 -and (Get-Item -LiteralPath $dest -Force).Length -le 0) { throw "archive copy is empty" }
   Remove-Item -LiteralPath $Old -Force -ErrorAction Stop
   return $dest
 }
@@ -338,12 +346,15 @@ try {
         # real config and archives the intact original into legacy.
         # Cannot remove it -> do not start the helper; a fragment must never
         # replace the user's real settings.
+        # Back it up before deleting. The check above is best-effort, so if it
+        # ever calls a real config a fragment, the user can still recover it
+        # from the .leftover copy in legacy.
         try {
-          Remove-Item -LiteralPath $new -Force -ErrorAction Stop
-          Write-Host "[ear] $f in data\f9 was a half-written leftover, removed it and re-publishing"
+          $keep = Archive-Old $new $f $legacy "leftover"
+          Write-Host "[ear] $f in data\f9 was a half-written leftover, backed up to $keep and removed; re-publishing"
         } catch {
           $migFailed = $true
-          Write-Host "[ear] $f in data\f9 looks truncated and cannot be removed: $($_.Exception.Message)"
+          Write-Host "[ear] $f in data\f9 looks truncated; backup/removal failed, leaving it alone: $($_.Exception.Message)"
           continue
         }
       }
