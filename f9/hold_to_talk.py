@@ -67,6 +67,10 @@ DEFAULTS = {
 
 VK = {
     **{f"F{i}": 0x6F + i for i in range(1, 13)},
+    # 单个字母 / 数字。ui.ts 与 resolve-python.ps1 那两处的文法本来就收 [A-Z]|[0-9]，
+    # 这里不收就等于同一个值三种说法：页面能存、这里起不来。
+    **{chr(c): c for c in range(0x41, 0x5B)},
+    **{chr(c): c for c in range(0x30, 0x3A)},
     "SCROLL": 0x91,
     "PAUSE": 0x13,
     "INSERT": 0x2D,
@@ -368,12 +372,20 @@ def main() -> int:
     name = pick_hotkey(cfg)
     vk, mods = parse_hotkey(name)
     if vk is None:
+        # 三处同一个说法：插件页保存时硬拒（人就在跟前，能当场改）；
+        # 走到这里说明是手改过的文件，降级到 F9 并说出来，不退出——
+        # 退出的结果是 F9 整个不起，比换一个键更糟。
+        fallback = DEFAULTS["hotkey"]
         print(
-            f"热键写法不认识：{name}（只认 F1–F12 这类单个键，前面可加 Ctrl/Alt/Shift/Win，修饰键不能重复，不能写两个键）",
+            f"热键写法不认识：{name}（只认 F1–F12、单个字母或数字，前面可加 Ctrl/Alt/Shift/Win，"
+            f"修饰键不能重复，不能写两个键），这次按 {fallback} 起。",
             file=sys.stderr,
         )
-        log(f"hotkey {name} 写法不认识，没有注册", cfg)
-        return 2
+        log(f"hotkey {name} 写法不认识，改用 {fallback}", cfg)
+        name = fallback
+        vk, mods = parse_hotkey(name)
+        if vk is None:
+            return 2
 
     mode, target, target_note = target_of(cfg)
     rate = int(cfg["sample_rate"])

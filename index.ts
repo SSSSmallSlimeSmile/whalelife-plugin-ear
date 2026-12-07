@@ -742,12 +742,16 @@ export async function apply(ctx: Context) {
     }
     const exe = f9Interpreter();
     try {
-      // 热键校验在这里只降级不拒绝：配置写坏了她还得能用（用 F9），
-  // 但要在日志和状态里说清楚，不能悄悄换键。保存那一头是严格拒的。
-  const savedHotkey = normalizeHotkey(cfg.f9_hotkey);
-  if (!savedHotkey) ctx.logger.warn(`F9 热键写法不认识：${JSON.stringify(cfg.f9_hotkey)}，这次按 F9 起`);
-  const hotkey = savedHotkey ?? "F9";
-  const c = spawn(exe, [f9Script, "--plugin-hotkey", hotkey, "--data-dir", f9Data], {
+      // 热键校验在这里只降级不拒绝：配置写坏了她还得能用。
+      // 不传 --plugin-hotkey（而不是硬塞 F9）：helper 按 f9.json 手改值 > 插件页 > F9
+      // 的顺序挑，start-f9.bat 那条入口也是这么走的，两条路给出的键才是同一个。
+      // 保存那一头仍然是硬拒。
+      const savedHotkey = normalizeHotkey(cfg.f9_hotkey);
+      if (!savedHotkey) ctx.logger.warn(`F9 热键写法不认识：${JSON.stringify(cfg.f9_hotkey)}，交给 helper 按 f9.json / 默认 F9 挑`);
+      const f9Args = [f9Script];
+      if (savedHotkey) f9Args.push("--plugin-hotkey", savedHotkey);
+      f9Args.push("--data-dir", f9Data);
+      const c = spawn(exe, f9Args, {
         cwd: join(HERE, "f9"),
         windowsHide: true,
         stdio: ["ignore", "ignore", "pipe"],

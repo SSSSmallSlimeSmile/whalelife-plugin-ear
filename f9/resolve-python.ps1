@@ -344,6 +344,9 @@ try {
     # pretending it read a key, and let the helper pick from f9.json / default.
     if (Test-Path -LiteralPath $Config -PathType Leaf) {
       Write-Host "[ear] could not parse config.json; the helper will use its own hotkey setting"
+    } else {
+      # 首次安装就是这种：没有 config.json 不算出错，但也不能一声不吭。
+      Write-Host "[ear] no config.json yet; the helper will use its own hotkey setting"
     }
   } elseif ($pc.PSObject.Properties.Name -contains "f9_hotkey") {
     $rawHk = [string]$pc.f9_hotkey
