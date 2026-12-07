@@ -229,18 +229,30 @@ try {
   # One entry point at a time. The plugin page and this launcher can both be
   # running; check-then-write gives no exclusivity, and a forced copy overwrites
   # -- both passing the check means they wreck each other's work. Take an
-  # exclusive lock file; if someone else holds it, skip this pass and leave the
-  # originals alone; they get migrated next time. A lock older than 60 seconds
-  # is stale (left behind by a process that was killed).
+  # exclusive lock file; if someone else holds it, wait briefly, then give up
+  # and do NOT start the helper: starting it would make it write a default
+  # f9.json into data\f9, and the next pass would archive the user's real
+  # settings into legacy instead of using them.
+  #
+  # The lock file carries a token so we only ever delete our own: A can overrun,
+  # B can take the stale lock, and A finishing must not remove B's lock.
+  # Every file gets a touch before it is moved, so moving a big log does not
+  # make the lock look stale. 5 minutes, not 60 seconds: a live migration must
+  # not be robbed mid-way.
   $lock = Join-Path $Data ".migrate.lock"
   $lockStream = $null
-  for ($i = 0; $i -lt 2; $i++) {
+  $lockToken = "$PID-" + [guid]::NewGuid().ToString("N").Substring(0, 8)
+  for ($i = 0; $i -lt 6; $i++) {
+    if ($i -gt 0) { Start-Sleep -Milliseconds 40 }
     try {
       $lockStream = [System.IO.File]::Open($lock, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+      $bytes = [System.Text.Encoding]::UTF8.GetBytes($lockToken)
+      $lockStream.Write($bytes, 0, $bytes.Length)
+      $lockStream.Flush()
       break
     } catch [System.IO.IOException] {
       try {
-        if (((Get-Item -LiteralPath $lock -Force).LastWriteTimeUtc).AddSeconds(60) -lt [DateTime]::UtcNow) {
+        if (((Get-Item -LiteralPath $lock -Force).LastWriteTimeUtc).AddMilliseconds(300000) -lt [DateTime]::UtcNow) {
           Remove-Item -LiteralPath $lock -Force -ErrorAction Stop
           continue
         }
@@ -249,55 +261,70 @@ try {
     }
   }
   if (-not $lockStream) {
-    Write-Host "[ear] another entry point is migrating F9 config right now; skipping this pass"
-  } else {
-    try {
-      $legacy = Join-Path $Data "legacy"
-      foreach ($f in @("f9.json", "f9.log")) {
-        $old = Join-Path $root $f
-        if (-not (Test-Path -LiteralPath $old -PathType Leaf)) { continue }
-        $new = Join-Path $Data $f
-        if (-not (Test-Path -LiteralPath $new)) {
-          # Publish via a temp file in the same directory: write, confirm, then
-          # Move (atomic on one volume; Move refuses to overwrite). A half-written
-          # temp never becomes a real config that the next pass would treat as
-          # authoritative and archive the good original away.
-          $tmp = Join-Path $Data ("." + $f + ".tmp-" + [guid]::NewGuid().ToString("N").Substring(0, 6))
-          try {
-            [System.IO.File]::Copy($old, $tmp, $false)
-            if (-not (Test-Path -LiteralPath $tmp -PathType Leaf)) { throw "temp file did not land" }
-            [System.IO.File]::Move($tmp, $new)
-            Remove-Item -LiteralPath $old -Force -ErrorAction Stop
-          } catch {
-            if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
-            if (-not (Test-Path -LiteralPath $old -PathType Leaf)) {
-              Write-Host "[ear] old $f was taken by the other entry point mid-migration; nothing to do"
-              continue
-            }
-            if (Test-Path -LiteralPath $new) {
-              try {
-                $dest = Archive-Old $old $f $legacy
-                Write-Host "[ear] old $f clashed with data\f9, archived to $dest"
-              } catch {
-                Write-Host "[ear] could not archive old $f, left it alone: $($_.Exception.Message)"
-              }
-              continue
-            }
-            Write-Host "[ear] could not move old $f into data\f9, left it alone: $($_.Exception.Message)"
-          }
-          continue
-        }
+    Write-Host "[ear] another entry point is migrating F9 config right now; helper not started, try again in a few seconds"
+    exit 1
+  }
+  $migFailed = $false
+  try {
+    $legacy = Join-Path $Data "legacy"
+    foreach ($f in @("f9.json", "f9.log")) {
+      try { (Get-Item -LiteralPath $lock -Force).LastWriteTimeUtc = [DateTime]::UtcNow } catch { }
+      $old = Join-Path $root $f
+      if (-not (Test-Path -LiteralPath $old -PathType Leaf)) { continue }
+      $new = Join-Path $Data $f
+      if (-not (Test-Path -LiteralPath $new)) {
+        # Publish via a temp file in the same directory: write, confirm (exists and
+        # not empty), then Move (File.Move refuses to overwrite, unlike Node's
+        # rename on Windows). A half-written temp never becomes a real config that
+        # the next pass would treat as authoritative and archive the good original
+        # away.
+        $tmp = Join-Path $Data ("." + $f + ".tmp-" + [guid]::NewGuid().ToString("N").Substring(0, 6))
         try {
-          $dest = Archive-Old $old $f $legacy
-          Write-Host "[ear] old $f clashed with data\f9, archived to $dest"
+          [System.IO.File]::Copy($old, $tmp, $false)
+          if (-not (Test-Path -LiteralPath $tmp -PathType Leaf)) { throw "temp file did not land" }
+          if ((Get-Item -LiteralPath $tmp -Force).Length -le 0) { throw "temp file is empty" }
+          [System.IO.File]::Move($tmp, $new)
+          Remove-Item -LiteralPath $old -Force -ErrorAction Stop
         } catch {
-          Write-Host "[ear] could not archive old $f, left it alone: $($_.Exception.Message)"
+          if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+          if (-not (Test-Path -LiteralPath $old -PathType Leaf)) {
+            Write-Host "[ear] old $f was taken by the other entry point mid-migration; nothing to do"
+            continue
+          }
+          if (Test-Path -LiteralPath $new) {
+            try {
+              $dest = Archive-Old $old $f $legacy
+              Write-Host "[ear] old $f clashed with data\f9, archived to $dest"
+            } catch {
+              $migFailed = $true
+              Write-Host "[ear] could not archive old $f, left it alone: $($_.Exception.Message)"
+            }
+            continue
+          }
+          $migFailed = $true
+          Write-Host "[ear] could not move old $f into data\f9, left it alone: $($_.Exception.Message)"
         }
+        continue
       }
-    } finally {
-      $lockStream.Dispose()
-      Remove-Item -LiteralPath $lock -Force -ErrorAction SilentlyContinue
+      try {
+        $dest = Archive-Old $old $f $legacy
+        Write-Host "[ear] old $f clashed with data\f9, archived to $dest"
+      } catch {
+        $migFailed = $true
+        Write-Host "[ear] could not archive old $f, left it alone: $($_.Exception.Message)"
+      }
     }
+  } finally {
+    $lockStream.Dispose()
+    try {
+      if (([System.IO.File]::ReadAllText($lock, [System.Text.Encoding]::UTF8)) -eq $lockToken) {
+        Remove-Item -LiteralPath $lock -Force -ErrorAction SilentlyContinue
+      }
+    } catch { }
+  }
+  if ($migFailed) {
+    Write-Host "[ear] something in f9\ could not be migrated; helper not started -- starting it would create a default config in data\f9 and push the real one into legacy"
+    exit 1
   }
 
   Write-Host "[ear] Starting F9 helper with: ""$exe"""

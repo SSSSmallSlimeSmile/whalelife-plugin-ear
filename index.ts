@@ -8,7 +8,7 @@
 import type { Context } from "../../core/context.ts";
 import { execFile, spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { mkdir, writeFile } from "node:fs/promises";
-import { closeSync, constants, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, truncateSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { closeSync, constants, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, truncateSync, unlinkSync, utimesSync, writeFileSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -536,14 +536,39 @@ export async function apply(ctx: Context) {
    *  用 data/f9/.migrate.lock 排他创建当锁；抢不到就这次跳过，原件留着，
    *  下次还会迁——比两边一起动手安全。锁超过 60 秒算陈旧（进程被杀留下的）。 */
   const MIGRATE_LOCK = join(f9Data, ".migrate.lock");
-  const acquireMigrateLock = (): number | null => {
-    for (let attempt = 0; attempt < 2; attempt++) {
+  /** 同步睡一小会儿。只在启动 F9 这条路上用，最多占几百毫秒。 */
+  const sleepSync = (ms: number) => {
+    try {
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+    } catch {
+      // 不支持就干脆不睡，退化成快速重试
+    }
+  };
+  /** 迁移最多几百毫秒，但大日志也可能慢；留 5 分钟才算陈旧，
+   *  并且每处理一个文件就续一次期。太短的话，一个还在跑的迁移会被别人抢走。 */
+  const MIGRATE_LOCK_STALE_MS = 300_000;
+
+  const acquireMigrateLock = (): { fd: number; token: string } | null => {
+    // 两个入口几乎同时启动时，先到的那个几毫秒就迁完了。所以被占时等一等，
+    // 别立刻放弃——一放弃，helper 就会在 data/f9 里生成一份默认 f9.json，
+    // 旧设置下次只能被归档到 legacy，用户看着像丢了。
+    for (let attempt = 0; attempt < 6; attempt++) {
+      if (attempt > 0) sleepSync(40);
       try {
-        return openSync(MIGRATE_LOCK, "wx");
+        const fd = openSync(MIGRATE_LOCK, "wx");
+        // 写上自己的标记。释放时只删自己那份——否则 A 超时、B 抢走锁、
+        // A 干完把 B 的锁删了，第三个入口就能在 B 还在搬的时候插进来。
+        const token = `${process.pid}-${Math.random().toString(16).slice(2, 10)}`;
+        writeSync(fd, token);
+        return { fd, token };
       } catch (error: any) {
-        if (error?.code !== "EEXIST") throw error;
+        // PowerShell 那边是 FileShare::None 打开的，Node 这边 wx 去碰它给出的是
+        // EBUSY / EACCES / EPERM，不是 EEXIST。几种都算「有人拿着」，
+        // 只认 EEXIST 会把正常占用当成故障，F9 直接起不来。
+        const code = error?.code;
+        if (code !== "EEXIST" && code !== "EACCES" && code !== "EPERM" && code !== "EBUSY") throw error;
         try {
-          if (Date.now() - statSync(MIGRATE_LOCK).mtimeMs > 60_000) {
+          if (Date.now() - statSync(MIGRATE_LOCK).mtimeMs > MIGRATE_LOCK_STALE_MS) {
             unlinkSync(MIGRATE_LOCK);
             continue;
           }
@@ -574,7 +599,7 @@ export async function apply(ctx: Context) {
     } catch (error: any) {
       return { moved, archived, failed, error: error?.message ?? String(error) };
     }
-    let lock: number | null;
+    let lock: { fd: number; token: string } | null;
     try {
       lock = acquireMigrateLock();
     } catch (error: any) {
@@ -610,6 +635,11 @@ export async function apply(ctx: Context) {
     };
     try {
       for (const name of ["f9.json", "f9.log"]) {
+        // 每处理一个文件续一次期：大日志搬得慢，别让另一个入口按 mtime 判它陈旧。
+        try {
+          const now = new Date();
+          utimesSync(MIGRATE_LOCK, now, now);
+        } catch {}
         const from = join(HERE, "f9", name);
         if (!existsSync(from)) continue;
         const to = join(f9Data, name);
@@ -637,8 +667,11 @@ export async function apply(ctx: Context) {
             copyFileSync(from, tmp);
           }
           if (!existsSync(tmp) || statSync(tmp).size === 0) throw new Error("临时文件没写成");
-          // 同目录内 rename 是原子的；Windows 上目标已存在会抛，不覆盖。
-          renameSync(tmp, to);
+          // 发布不能用 rename：Node 在 Windows 上 rename 会覆盖已存在的目标
+          // （libuv 传的是 MOVEFILE_REPLACE_EXISTING）。两个入口撞上时，
+          // 后一个会悄悄盖掉前一个刚发布的文件。COPYFILE_EXCL 才是「有就失败」。
+          copyFileSync(tmp, to, constants.COPYFILE_EXCL);
+          unlinkSync(tmp);
           unlinkSync(from);
           moved.push(name);
         } catch (error: any) {
@@ -666,8 +699,12 @@ export async function apply(ctx: Context) {
         }
       }
     } finally {
-      try { closeSync(lock); } catch {}
-      try { unlinkSync(MIGRATE_LOCK); } catch {}
+      // 先放句柄：readFile 要再开一次，共享方式不同的话会撞。
+      try { closeSync(lock.fd); } catch {}
+      try {
+        // 只删自己的锁。读不到（别人已经删了）就不动。
+        if (readFileSync(MIGRATE_LOCK, "utf8").trim() === lock.token) unlinkSync(MIGRATE_LOCK);
+      } catch {}
     }
     if (moved.length) ctx.logger.info("F9 数据已搬到 data/f9：" + moved.join("、"));
     if (archived.length) ctx.logger.info("F9 旧文件与 data/f9 同名，已归档到 legacy：" + archived.join("、"));
@@ -691,6 +728,18 @@ export async function apply(ctx: Context) {
     if (!existsSync(f9Script)) return { ok: false, reason: "脚本不在：" + f9Script };
     const mig = migrateF9Data();
     if (mig.error) return { ok: false, reason: "建不了数据目录：" + mig.error };
+    // 跳过和失败都不能继续往下走：helper 一起来就在 data/f9 里写一份默认 f9.json，
+    // 下次迁移时 data/f9 已有同名，用户真正的那份只能被归档进 legacy——
+    // 表现就是「设置莫名其妙被重置了」。宁可这次不起，让他再点一次。
+    if (mig.skipped) {
+      return { ok: false, reason: "另一个入口正在迁移 F9 配置，过几秒再点一次" };
+    }
+    if (mig.failed.length) {
+      return {
+        ok: false,
+        reason: `f9\\ 里的 ${mig.failed.join("、")} 没搬走（多半被别的程序占着）。先把它删掉或挪进 data\\f9 再开——不然 helper 会在 data/f9 新建一份默认配置，把你原来的设置顶成归档`,
+      };
+    }
     const exe = f9Interpreter();
     try {
       // 热键校验在这里只降级不拒绝：配置写坏了她还得能用（用 F9），
