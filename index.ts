@@ -19,23 +19,36 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 /** 念话那套插件在哪一个上：新的是 voice-gsv（嗓子），老的 mouth 已经并进去了。
  *  返回插件 id，没有可用插件时返回 null。 */
 function speechPlugin(): string | null {
+  let disabled: string[] = [];
   try {
     const raw = readFileSync(join(HERE, "..", "..", "config", "plugins.json"), "utf8");
-    const disabled = JSON.parse(raw)?.disabled;
-    for (const id of ["voice-gsv", "mouth"]) {
-      if (!existsSync(join(HERE, "..", id, "plugin.yaml"))) continue;
-      if (Array.isArray(disabled) && disabled.includes(id)) continue;
-      return id;
+    const list = JSON.parse(raw)?.disabled;
+    if (Array.isArray(list)) disabled = list;
+  } catch { /* 首次安装还没生成 plugins.json，按没有停用列表处理 */ }
+  const usable = (id: string) =>
+    !!id && !disabled.includes(id) && existsSync(join(HERE, "..", id, "plugin.yaml"));
+
+  // 先看宿主「使用配置 → 文字转语音」绑的那条：绑到本机插件（protocol 不是
+  // openai-compatible / gemini 的，比如 voice-gsv / mouth）就认它；没绑或绑的是云端，
+  // 再照旧按目录扫。
+  try {
+    const conf = JSON.parse(readFileSync(join(HERE, "..", "..", "config", "config.json"), "utf8"));
+    const bound = conf?.model_bindings?.tts;
+    if (bound) {
+      const model = (conf?.models ?? []).find((m: any) => m?.id === bound && m?.type === "tts");
+      const prov = model ? (conf?.providers ?? []).find((p: any) => p?.id === model.provider) : null;
+      const proto = String(prov?.protocol ?? "");
+      if (proto && proto !== "openai-compatible" && !proto.startsWith("gemini")) {
+        if (usable(proto)) return proto;
+        if (usable(String(prov?.id ?? ""))) return String(prov.id);
+      }
     }
-    return null;
-  } catch {
-    // plugins.json 读不到（首次安装时还没生成）或者坏了，不能当成「嗓子可用」：
-    // 那会在只装耳朵的环境里让「嗓子」页签可点。没有停用列表就按目录判断。
-    for (const id of ["voice-gsv", "mouth"]) {
-      if (existsSync(join(HERE, "..", id, "plugin.yaml"))) return id;
-    }
-    return null;
+  } catch { /* config 读不到就退回目录扫 */ }
+
+  for (const id of ["voice-gsv", "mouth"]) {
+    if (usable(id)) return id;
   }
+  return null;
 }
 
 const DEFAULTS = {
