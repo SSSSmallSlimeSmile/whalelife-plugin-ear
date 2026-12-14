@@ -40,7 +40,6 @@ function speechPlugin(): string | null {
       const proto = String(prov?.protocol ?? "");
       if (proto && proto !== "openai-compatible" && !proto.startsWith("gemini")) {
         if (usable(proto)) return proto;
-        if (usable(String(prov?.id ?? ""))) return String(prov.id);
       }
     }
   } catch { /* config 读不到就退回目录扫 */ }
@@ -130,13 +129,14 @@ export async function apply(ctx: Context) {
     };
   };
 
-  /** 边车参数里加的那两条（--stt_url / --stt_model）和给它的 key。出错时退回本地引擎，不拦。 */
-  const sttSidecar = (): { args: string[]; env: Record<string, string> } => {
+  /** 边车参数里加的那两条（--stt_url / --stt_model）和给它的 key。
+   *  选了但配置无效时不再静默退回本地：把原因带回去，跟开麦那条路一样明确报错。 */
+  const sttSidecar = (): { args: string[]; env: Record<string, string>; error?: string } => {
     let stt: ReturnType<typeof sttTarget> = null;
     try {
       stt = sttTarget();
-    } catch {
-      stt = null;
+    } catch (error: any) {
+      return { args: [], env: {}, error: String(error?.message ?? error) };
     }
     if (!stt) return { args: [], env: {} };
     return { args: ["--stt_url", stt.url, "--stt_model", stt.model], env: stt.key ? { WHALELIFE_EAR_STT_KEY: stt.key } : {} };
@@ -990,6 +990,11 @@ export async function apply(ctx: Context) {
       lines.push(`[×] 边车脚本不在：${cfg.script}`);
       return { ok: false, lines };
     }
+    const sttBad = sttSidecar().error;
+    if (sttBad) {
+      lines.push(`[×] 语音转文字模型配置有问题：${sttBad}`);
+      return { ok: false, lines };
+    }
     lines.push(`[·] python：${cfg.python}`);
     lines.push(`[·] 引擎：${cfg.engine}，设备号 ${cfg.device}`);
     const t0 = Date.now();
@@ -1020,6 +1025,8 @@ export async function apply(ctx: Context) {
   /** 识别一个 wav 文件（16bit PCM）。 */
   const recognize = async (wavPath: string): Promise<{ ok: boolean; text?: string; error?: string; note?: string }> => {
     await reload();
+    const sttBad = sttSidecar().error;
+    if (sttBad) return { ok: false, error: `语音转文字模型配置有问题：${sttBad}` };
     const out = await runSidecar(["--recognize", wavPath]);
     const line = sidecarOut(out);
     if (!line) {
@@ -1140,7 +1147,12 @@ export async function apply(ctx: Context) {
       const sessions = await ctx.sessions.list().catch(() => [] as any[]);
       const currentId = await ctx.sessions.current().catch(() => "");
       res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
-      const sttModels = (ctx.models?.list?.("stt") ?? []).map((m) => ({ id: m.id, name: m.name || m.model }));
+      let sttModels: { id: string; name: string }[] = [];
+      try {
+        sttModels = (ctx.models?.list?.("stt") ?? []).map((m: any) => ({ id: m.id, name: m.name || m.model }));
+      } catch (error: any) {
+        ctx.logger.warn(`耳朵设置页：读不到宿主 STT 模型列表：${String(error?.message ?? error)}`);
+      }
       res.end(renderPage(cfg, { mouth: speechPlugin(), sessions, currentId, sttModels }));
     },
     { title: "耳朵", navigation: true },
