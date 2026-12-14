@@ -107,6 +107,7 @@ export async function apply(ctx: Context) {
     if (!id) return null;
     const link = ctx.models.connection(id);
     if (link.type !== "stt") throw new Error(`「${link.name}」不是语音转文字类型的模型配置`);
+    if (link.protocol === "ear") return null; // 宿主「使用配置」里耳朵自己那条：走本地边车
     if (link.protocol !== "openai-compatible") throw new Error(`「${link.name}」的协议是 ${link.protocol}，耳朵只认 OpenAI 兼容的 /audio/transcriptions`);
     return {
       url: String(link.base_url || "").replace(/\/+$/, ""),
