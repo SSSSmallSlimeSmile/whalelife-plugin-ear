@@ -35,8 +35,8 @@ function speechPlugin(): string | null {
     const conf = JSON.parse(readFileSync(join(HERE, "..", "..", "config", "config.json"), "utf8"));
     const bound = conf?.model_bindings?.tts;
     if (bound) {
-      const model = (conf?.models ?? []).find((m: any) => m?.id === bound && m?.type === "tts");
-      const prov = model ? (conf?.providers ?? []).find((p: any) => p?.id === model.provider) : null;
+      const model = (conf?.models ?? []).find((m: any) => m?.id === bound && m?.type === "tts" && m.enabled !== false);
+      const prov = model ? (conf?.providers ?? []).find((p: any) => p?.id === model.provider && p.enabled !== false) : null;
       const proto = String(prov?.protocol ?? "");
       if (proto && proto !== "openai-compatible" && !proto.startsWith("gemini")) {
         if (usable(proto)) return proto;
@@ -139,7 +139,8 @@ export async function apply(ctx: Context) {
       return { args: [], env: {}, error: String(error?.message ?? error) };
     }
     if (!stt) return { args: [], env: {} };
-    return { args: ["--stt_url", stt.url, "--stt_model", stt.model], env: stt.key ? { WHALELIFE_EAR_STT_KEY: stt.key } : {} };
+    // 无凭据的连接也要覆盖父进程可能留有的旧值。
+    return { args: ["--stt_url", stt.url, "--stt_model", stt.model], env: { WHALELIFE_EAR_STT_KEY: stt.key } };
   };
 
   let child: ChildProcessWithoutNullStreams | null = null;
@@ -473,7 +474,7 @@ export async function apply(ctx: Context) {
     const c = spawn(cfg.python, args, {
       cwd: HERE,
       windowsHide: true,
-      env: { ...process.env, PYTHONIOENCODING: "utf-8", PYTHONUNBUFFERED: "1", ...(stt?.key ? { WHALELIFE_EAR_STT_KEY: stt.key } : {}) },
+      env: { ...process.env, PYTHONIOENCODING: "utf-8", PYTHONUNBUFFERED: "1", WHALELIFE_EAR_STT_KEY: stt?.key ?? "" },
     }) as ChildProcessWithoutNullStreams;
     child = c;
     listening = true;
@@ -927,7 +928,7 @@ export async function apply(ctx: Context) {
   });
 
   /** 边车公共参数。 */
-  const sidecarArgs = (extra: string[]) => [
+  const sidecarArgs = (extra: string[], stt: ReturnType<typeof sttSidecar>) => [
     cfg.script,
     ...extra,
     "--device", String(cfg.device),
@@ -936,16 +937,17 @@ export async function apply(ctx: Context) {
     "--sensevoice_dir", String(cfg.sensevoice_dir),
     "--language", String(cfg.language),
     "--initial_prompt", String(cfg.initial_prompt),
-    ...sttSidecar().args,
+    ...stt.args,
   ];
 
   /** 异步跑边车。不能用 spawnSync：它会卡住整个插件进程，心跳断掉就被看门狗切。 */
-  const runSidecar = (extra: string[], timeout = 240_000) =>
+  const runSidecar = (extra: string[], stt: ReturnType<typeof sttSidecar>, timeout = 240_000) =>
     new Promise<{ stdout: string; stderr: string; status: number | null }>((resolve) => {
-      const child = spawn(cfg.python, sidecarArgs(extra), {
+      // 地址、模型和凭据必须来自同一份已校验的连接快照。
+      const child = spawn(cfg.python, sidecarArgs(extra, stt), {
         cwd: HERE,
         windowsHide: true,
-        env: { ...process.env, PYTHONIOENCODING: "utf-8", PYTHONUNBUFFERED: "1", ...sttSidecar().env },
+        env: { ...process.env, PYTHONIOENCODING: "utf-8", PYTHONUNBUFFERED: "1", ...stt.env },
       });
       let stdout = "";
       let stderr = "";
@@ -990,15 +992,15 @@ export async function apply(ctx: Context) {
       lines.push(`[×] 边车脚本不在：${cfg.script}`);
       return { ok: false, lines };
     }
-    const sttBad = sttSidecar().error;
-    if (sttBad) {
-      lines.push(`[×] 语音转文字模型配置有问题：${sttBad}`);
+    const stt = sttSidecar();
+    if (stt.error !== undefined) {
+      lines.push(`[×] 语音转文字模型配置有问题：${stt.error}`);
       return { ok: false, lines };
     }
     lines.push(`[·] python：${cfg.python}`);
     lines.push(`[·] 引擎：${cfg.engine}，设备号 ${cfg.device}`);
     const t0 = Date.now();
-    const out = await runSidecar(["--selftest"]);
+    const out = await runSidecar(["--selftest"], stt);
     const ms = Date.now() - t0;
     const line = sidecarOut(out);
     if (!line) {
@@ -1025,9 +1027,9 @@ export async function apply(ctx: Context) {
   /** 识别一个 wav 文件（16bit PCM）。 */
   const recognize = async (wavPath: string): Promise<{ ok: boolean; text?: string; error?: string; note?: string }> => {
     await reload();
-    const sttBad = sttSidecar().error;
-    if (sttBad) return { ok: false, error: `语音转文字模型配置有问题：${sttBad}` };
-    const out = await runSidecar(["--recognize", wavPath]);
+    const stt = sttSidecar();
+    if (stt.error !== undefined) return { ok: false, error: `语音转文字模型配置有问题：${stt.error}` };
+    const out = await runSidecar(["--recognize", wavPath], stt);
     const line = sidecarOut(out);
     if (!line) {
       const tail = String(out?.stderr ?? "").trim().split(/\r?\n/).slice(-3).join(" / ");
