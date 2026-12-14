@@ -44,6 +44,8 @@ const DEFAULTS = {
   device: 1,
   engine: "sensevoice",
   model: "base",
+  /** 宿主「语音转文字」里选的那条模型配置 id；空 = 走本地边车引擎。 */
+  stt_model: "",
   sensevoice_dir: "",
   language: "zh",
   initial_prompt: "勘，誊，astrbot，whalelife，Minecraft，ComfyUI，Lora，表情包，插件，麦克风",
@@ -92,6 +94,40 @@ export async function apply(ctx: Context) {
     }
   };
 
+  /** 把 ${ENV:NAME} 换成环境变量里的值，其余原样。 */
+  const expand = (value: unknown): string => {
+    const raw = typeof value === "string" ? value.trim() : "";
+    const hit = /^\$\{ENV:([A-Za-z_][A-Za-z0-9_]*)\}$/.exec(raw);
+    return hit ? String(process.env[hit[1]] ?? "").trim() : raw;
+  };
+
+  /** 宿主「语音转文字」里选的那条模型配置。没选返回 null；选了但不可用就抛错。 */
+  const sttTarget = (): { url: string; model: string; key: string; name: string } | null => {
+    const id = String((cfg as any).stt_model ?? "").trim();
+    if (!id) return null;
+    const link = ctx.models.connection(id);
+    if (link.type !== "stt") throw new Error(`「${link.name}」不是语音转文字类型的模型配置`);
+    if (link.protocol !== "openai-compatible") throw new Error(`「${link.name}」的协议是 ${link.protocol}，耳朵只认 OpenAI 兼容的 /audio/transcriptions`);
+    return {
+      url: String(link.base_url || "").replace(/\/+$/, ""),
+      model: String(link.model || ""),
+      key: expand(link.api_key),
+      name: String(link.name || id),
+    };
+  };
+
+  /** 边车参数里加的那两条（--stt_url / --stt_model）和给它的 key。出错时退回本地引擎，不拦。 */
+  const sttSidecar = (): { args: string[]; env: Record<string, string> } => {
+    let stt: ReturnType<typeof sttTarget> = null;
+    try {
+      stt = sttTarget();
+    } catch {
+      stt = null;
+    }
+    if (!stt) return { args: [], env: {} };
+    return { args: ["--stt_url", stt.url, "--stt_model", stt.model], env: stt.key ? { WHALELIFE_EAR_STT_KEY: stt.key } : {} };
+  };
+
   let child: ChildProcessWithoutNullStreams | null = null;
   let listening = false;
   let ready = false;
@@ -101,6 +137,9 @@ export async function apply(ctx: Context) {
   let lastError = "";
   let lastF9Error = "";
   let buf = "";
+
+  /** 宿主给临时资料回合写的占位话，不是给人听的。 */
+  const TRANSIENT_NOTE = "本轮使用了临时资料，完整回复不保存；实际动作及结果以已保存的工具回执为准。";
 
   /** 把一句话当用户消息投进会话。 */
   const deliver = async (text: string) => {
@@ -118,12 +157,14 @@ export async function apply(ctx: Context) {
         : await ctx.sessions.run(input);
       const replyText = String(reply ?? "").trim();
       ctx.logger.info(`耳朵回复 ${replyText.length} 字`);
+      // 占位话不念；去掉之后还剩正事，才交给嘴巴。
+      const speech = replyText.split(TRANSIENT_NOTE).join("").trim();
       // 回话交给「嘴巴」插件念。没装、被停用、或者开关关着，都只是不出声，不影响打字。
-      if (speak_reply && replyText) {
+      if (speak_reply && speech) {
         try {
           const said: any = await ctx.tools.call(
             "mouth_say",
-            { text: replyText },
+            { text: speech },
             { permission: "full", origin: { platform: "ear", action: "hold_to_talk" } } as any,
           );
           const note =
@@ -396,6 +437,12 @@ export async function apply(ctx: Context) {
     if (child) return { ok: false as const, reason: "已经在听了" };
     if (ctx.signal.aborted) return { ok: false as const, reason: "插件正在停止" };
     if (!cfg.python) return { ok: false as const, reason: "没填 Python 解释器" };
+    let stt: ReturnType<typeof sttTarget> = null;
+    try {
+      stt = sttTarget();
+    } catch (error: any) {
+      return { ok: false as const, reason: `语音转文字模型配置有问题：${error?.message ?? error}` };
+    }
     const args = [
       cfg.script,
       "--start",
@@ -407,11 +454,12 @@ export async function apply(ctx: Context) {
       "--initial_prompt", String(cfg.initial_prompt),
       "--silence", String(cfg.silence),
       "--max_len", String(cfg.max_len),
+      ...(stt ? ["--stt_url", stt.url, "--stt_model", stt.model] : []),
     ];
     const c = spawn(cfg.python, args, {
       cwd: HERE,
       windowsHide: true,
-      env: { ...process.env, PYTHONIOENCODING: "utf-8", PYTHONUNBUFFERED: "1" },
+      env: { ...process.env, PYTHONIOENCODING: "utf-8", PYTHONUNBUFFERED: "1", ...(stt?.key ? { WHALELIFE_EAR_STT_KEY: stt.key } : {}) },
     }) as ChildProcessWithoutNullStreams;
     child = c;
     listening = true;
@@ -874,6 +922,7 @@ export async function apply(ctx: Context) {
     "--sensevoice_dir", String(cfg.sensevoice_dir),
     "--language", String(cfg.language),
     "--initial_prompt", String(cfg.initial_prompt),
+    ...sttSidecar().args,
   ];
 
   /** 异步跑边车。不能用 spawnSync：它会卡住整个插件进程，心跳断掉就被看门狗切。 */
@@ -882,7 +931,7 @@ export async function apply(ctx: Context) {
       const child = spawn(cfg.python, sidecarArgs(extra), {
         cwd: HERE,
         windowsHide: true,
-        env: { ...process.env, PYTHONIOENCODING: "utf-8", PYTHONUNBUFFERED: "1" },
+        env: { ...process.env, PYTHONIOENCODING: "utf-8", PYTHONUNBUFFERED: "1", ...sttSidecar().env },
       });
       let stdout = "";
       let stderr = "";
@@ -1077,7 +1126,8 @@ export async function apply(ctx: Context) {
       const sessions = await ctx.sessions.list().catch(() => [] as any[]);
       const currentId = await ctx.sessions.current().catch(() => "");
       res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
-      res.end(renderPage(cfg, { mouth: speechPlugin(), sessions, currentId }));
+      const sttModels = (ctx.models?.list?.("stt") ?? []).map((m) => ({ id: m.id, name: m.name || m.model }));
+      res.end(renderPage(cfg, { mouth: speechPlugin(), sessions, currentId, sttModels }));
     },
     { title: "耳朵", navigation: true },
   );

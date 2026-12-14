@@ -97,6 +97,9 @@ class Ear:
         self.engine = ""
         self.turns = 0
         self.threshold = 0.012
+        # 宿主「语音转文字」里选的那条模型配置；空 = 走本地引擎。
+        self.stt_url = (getattr(args, "stt_url", "") or "").strip()
+        self.stt_model = (getattr(args, "stt_model", "") or "").strip()
 
     # ---------- 采集 ----------
     def _device(self):
@@ -117,6 +120,10 @@ class Ear:
 
     # ---------- 引擎 ----------
     def load_engine(self):
+        if self.stt_url:
+            # 走宿主配置的识别服务：不加载本地 SenseVoice/whisper，省内存。
+            self.engine = "http"
+            return None
         eng = (self.args.engine or "sensevoice").lower()
         if eng == "whisper":
             from faster_whisper import WhisperModel
@@ -128,6 +135,8 @@ class Ear:
                          trust_remote_code=True, disable_update=True, device="cpu")
 
     def transcribe(self, audio):
+        if self.stt_url:
+            return self.http_transcribe(audio)
         if self.engine == "whisper":
             segments, _ = self.model.transcribe(
                 audio, language=self.args.language, beam_size=1,
@@ -136,6 +145,61 @@ class Ear:
         from funasr.utils.postprocess_utils import rich_transcription_postprocess
         res = self.model.generate(input=audio, language=self.args.language, use_itn=True)
         return rich_transcription_postprocess(res[0]["text"]).strip()
+
+    def http_transcribe(self, audio):
+        """把一段音频发给宿主配置里的语音转文字模型（OpenAI 兼容 /audio/transcriptions）。"""
+        import io
+        import uuid
+        import urllib.error
+        import urllib.request
+        import wave
+        import numpy as np
+
+        pcm = (np.clip(audio, -1.0, 1.0) * 32767.0).astype(np.int16).tobytes()
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(SR)
+            w.writeframes(pcm)
+
+        boundary = "----whalelife-ear-" + uuid.uuid4().hex
+        parts = []
+
+        def field(name, value):
+            parts.append(("--%s\r\nContent-Disposition: form-data; name=\"%s\"\r\n\r\n%s\r\n" % (boundary, name, value)).encode("utf-8"))
+
+        field("model", self.stt_model or "whisper-1")
+        field("response_format", "json")
+        if self.args.language:
+            field("language", self.args.language)
+        parts.append(("--%s\r\nContent-Disposition: form-data; name=\"file\"; filename=\"voice.wav\"\r\nContent-Type: audio/wav\r\n\r\n" % boundary).encode("utf-8"))
+        parts.append(buf.getvalue())
+        parts.append(("\r\n--%s--\r\n" % boundary).encode("utf-8"))
+        body = b"".join(parts)
+
+        url = self.stt_url.rstrip("/")
+        if not url.endswith("/audio/transcriptions"):
+            url += "/audio/transcriptions"
+        req = urllib.request.Request(url, data=body, method="POST")
+        req.add_header("Content-Type", "multipart/form-data; boundary=" + boundary)
+        key = os.environ.get("WHALELIFE_EAR_STT_KEY", "").strip()
+        if key:
+            req.add_header("Authorization", "Bearer " + key)
+        try:
+            with urllib.request.urlopen(req, timeout=60) as r:
+                raw = r.read().decode("utf-8", "replace")
+        except urllib.error.HTTPError as e:
+            detail = e.read().decode("utf-8", "replace")[:200]
+            raise RuntimeError("语音转文字服务 HTTP %s：%s" % (e.code, detail))
+        except Exception as e:
+            raise RuntimeError("连不上语音转文字服务（%s）：%s" % (url, e))
+        try:
+            data = json.loads(raw)
+            text = data.get("text", "") if isinstance(data, dict) else ""
+        except Exception:
+            text = raw
+        return str(text or "").strip()
 
     def measure_noise(self) -> None:
         import numpy as np
@@ -214,6 +278,8 @@ def main() -> int:
     ap.add_argument("--initial_prompt", default="")
     ap.add_argument("--silence", type=float, default=0.8)
     ap.add_argument("--max_len", type=float, default=30.0)
+    ap.add_argument("--stt_url", default="")
+    ap.add_argument("--stt_model", default="")
     args = ap.parse_args()
 
     if args.list:

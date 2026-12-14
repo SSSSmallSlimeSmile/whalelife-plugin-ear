@@ -21,6 +21,12 @@ const FIELDS = {
     options: [{ value: "sensevoice", label: "SenseVoice（本地）" }],
     hint: "目前只有 SenseVoice。全部在本地跑，音频不出机器。",
   },
+  stt_model: {
+    kind: "select",
+    dynamic: "stt",
+    label: "宿主语音转文字模型",
+    hint: "选一条宿主「使用设置 → 语音转文字」里的模型配置（OpenAI 兼容的 /audio/transcriptions），切出来的音频就发给它，不再加载本地 SenseVoice/whisper。选「不用」就照旧走本地引擎。",
+  },
   model: {
     kind: "text",
     label: "模型档位",
@@ -145,6 +151,12 @@ export function sanitize(input: any): Record<string, unknown> {
     if (!(key in input)) continue;
     const value = (input as any)[key];
     const s: any = spec;
+    if (key === "stt_model") {
+      const text = String(value ?? "").trim();
+      if (!text) { out[key] = ""; continue; }
+      if (/^[A-Za-z0-9_.-]{1,64}$/.test(text)) out[key] = text;
+      continue;
+    }
     if (key === "f9_hotkey") {
       const hot = normalizeHotkey(value);
       if (!hot) {
@@ -181,7 +193,7 @@ export function sanitize(input: any): Record<string, unknown> {
   return out;
 }
 
-function field(key: FieldKey, cfg: any, disabled = false, dynSessions?: { id: string; name: string }[]): string {
+function field(key: FieldKey, cfg: any, disabled = false, dynSessions?: { id: string; name: string }[], dynStt?: { id: string; name: string }[]): string {
   const spec: any = FIELDS[key];
   const value = cfg?.[key];
   const name = esc(key);
@@ -202,6 +214,14 @@ function field(key: FieldKey, cfg: any, disabled = false, dynSessions?: { id: st
     const pinned = cur !== "";
     control = `<label class="pg-row"><span class="pg-label">${label}</span><select name="${name}" id="ear-target">${opts}</select></label>`
       + `<div class="pg-pin"><button type="button" id="ear-pin" data-fixed="${pinned ? "1" : "0"}">${pinned ? "解除固定" : "固定"}</button><span id="ear-pinmsg">${pinned ? "已固定，按一下解除" : "跟随活跃窗口"}</span></div>`;
+  } else if (spec.dynamic === "stt" && dynStt) {
+    const list = [{ id: "", name: "（不用，走本地引擎）" }, ...dynStt];
+    const cur = String(value ?? "");
+    const known = list.some((x) => x.id === cur);
+    const opts = list
+      .map((x) => `<option value="${esc(x.id)}"${x.id === cur ? " selected" : ""}>${esc(x.name || x.id)}</option>`)
+      .join("") + (known ? "" : `<option value="${esc(cur)}" selected>${esc(cur)}（不在列表里）</option>`);
+    control = `<label class="pg-row"><span class="pg-label">${label}</span><select name="${name}">${opts}</select></label>`;
   } else if (spec.kind === "select") {
     const opts = spec.options
       .map((o: any) => {
@@ -221,14 +241,14 @@ function field(key: FieldKey, cfg: any, disabled = false, dynSessions?: { id: st
 }
 /** 渲染配置页：结构和配色都走 /ui/styles.css，跟管理页同一套。 */
 /** 耳朵那一页的字段，按顺序排。 */
-const EAR_KEYS: FieldKey[] = ["python", "device", "engine", "model", "sensevoice_dir", "language", "initial_prompt", "silence", "max_len", "target_session", "queue_mode", "auto_start", "f9_hotkey", "f9_python", "auto_start_f9", "stop_f9_on_exit"];
+const EAR_KEYS: FieldKey[] = ["python", "device", "engine", "stt_model", "model", "sensevoice_dir", "language", "initial_prompt", "silence", "max_len", "target_session", "queue_mode", "auto_start", "f9_hotkey", "f9_python", "auto_start_f9", "stop_f9_on_exit"];
 /** 嗓子（念话）那一页的字段。 */
 const MOUTH_KEYS: FieldKey[] = ["speak_reply"];
 
 /** 每两个字段并成一行；只剩一个的自己占满整行。 */
-function pairs(keys: FieldKey[], cfg: any, disabled = false, dynSessions?: { id: string; name: string }[]): string {
+function pairs(keys: FieldKey[], cfg: any, disabled = false, dynSessions?: { id: string; name: string }[], dynStt?: { id: string; name: string }[]): string {
   return keys
-    .map((k) => field(k, cfg, disabled, dynSessions))
+    .map((k) => field(k, cfg, disabled, dynSessions, dynStt))
     .reduce<string[]>((acc, cur, i) => {
       if (i % 2 === 0) acc.push(`<div class="pg-pair">${cur}`);
       else acc[acc.length - 1] += `${cur}</div>`;
@@ -239,12 +259,12 @@ function pairs(keys: FieldKey[], cfg: any, disabled = false, dynSessions?: { id:
 
 export function renderPage(
   cfg: any,
-  opts: { mouth?: string | null; sessions?: { id: string; name: string }[]; currentId?: string } = {},
+  opts: { mouth?: string | null; sessions?: { id: string; name: string }[]; currentId?: string; sttModels?: { id: string; name: string }[] } = {},
 ): string {
   const mouthOk = opts.mouth !== null && opts.mouth !== undefined;
   const mouthName = opts.mouth ?? "";
   const sessions = opts.sessions ?? [];
-  const earFields = pairs(EAR_KEYS, cfg, false, sessions);
+  const earFields = pairs(EAR_KEYS, cfg, false, sessions, opts.sttModels ?? []);
   const mouthFields = pairs(MOUTH_KEYS, mouthOk ? cfg : {}, !mouthOk);
   // 没装嗓子时，页签也禁掉。光把字段禁用，页签看着还能点，容易以为能用。
   const mouthTab = mouthOk

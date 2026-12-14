@@ -63,6 +63,7 @@ Windows 上设备是按编号选的，不是按名字。`device` 填 `-1` 让系
   "sensevoice_dir": "",
   "device": -1,
   "engine": "sensevoice",
+  "stt_model": "",
   "language": "zh",
   "initial_prompt": "",
   "silence": 0.7,
@@ -82,6 +83,7 @@ Windows 上设备是按编号选的，不是按名字。`device` 填 `-1` 让系
 | `sensevoice_dir` | 模型目录，见上面第二条 |
 | `device` | 麦克风编号，`-1` 自动挑 |
 | `engine` | 目前只有 `sensevoice` |
+| `stt_model` | 可选。宿主「使用设置 → 语音转文字」里某条模型配置的 id（页面上那个下拉里选）。选了就把切出来的音频发给它（OpenAI 兼容 `/audio/transcriptions`），**不再加载本地 SenseVoice**；留空照旧走本地引擎 |
 | `language` | 识别语言，`zh` / `en` / `ja` / `ko` / `yue`，也能填 `auto` |
 | `initial_prompt` | 热词，逗号分隔。人名、项目名、专有名词填这儿，识别率会明显好一点 |
 | `silence` | 静音多少秒算一句结束。太短会把一句话切碎，太长会等很久才出字 |
