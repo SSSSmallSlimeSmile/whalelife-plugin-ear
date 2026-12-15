@@ -1044,6 +1044,25 @@ export async function apply(ctx: Context) {
     }
   };
 
+  // 只转写、不投递：给别的插件用（QQ 群聊收语音时调）。勘 2026-12-16
+  ctx.provide("ear.stt", {
+    apiVersion: "1.0.0",
+    transcribe: async (input: Buffer | string): Promise<{ ok: boolean; text?: string; error?: string; note?: string }> => {
+      if (typeof input === "string") return recognize(input);
+      let dir = "";
+      try {
+        dir = mkdtempSync(join(tmpdir(), "whalelife-ear-stt-"));
+        const file = join(dir, "in.wav");
+        writeFileSync(file, input);
+        return await recognize(file);
+      } catch (error: any) {
+        return { ok: false, error: error?.message ?? String(error) };
+      } finally {
+        if (dir) { try { rmSync(dir, { recursive: true, force: true }); } catch { /* 清理失败不影响结果 */ } }
+      }
+    },
+  });
+
   /** 读客户端上传的原始字节，限 8MB。 */
   const readAudio = async (req: any): Promise<Buffer> => {
     const chunks: Buffer[] = [];
