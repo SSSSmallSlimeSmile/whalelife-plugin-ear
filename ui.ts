@@ -27,6 +27,11 @@ const FIELDS = {
     label: "宿主语音转文字模型",
     hint: "选一条宿主「使用设置 → 语音转文字」里的模型配置（OpenAI 兼容的 /audio/transcriptions），切出来的音频就发给它，不再加载本地 SenseVoice/whisper。选「不用」就照旧走本地引擎。",
   },
+  stt_http_port: {
+    kind: "number", min: 0, max: 65535, step: 1,
+    label: "OpenAI 兼容接口端口",
+    hint: "给别的插件（官方 QQ 私聊等）调用的语音转文字口：POST http://127.0.0.1:这端口/v1/audio/transcriptions（multipart 的 file 字段）。填 0 关掉。改端口要重载耳朵。",
+  },
   model: {
     kind: "text",
     label: "模型档位",
@@ -241,7 +246,7 @@ function field(key: FieldKey, cfg: any, disabled = false, dynSessions?: { id: st
 }
 /** 渲染配置页：结构和配色都走 /ui/styles.css，跟管理页同一套。 */
 /** 耳朵那一页的字段，按顺序排。 */
-const EAR_KEYS: FieldKey[] = ["python", "device", "engine", "stt_model", "model", "sensevoice_dir", "language", "initial_prompt", "silence", "max_len", "target_session", "queue_mode", "auto_start", "f9_hotkey", "f9_python", "auto_start_f9", "stop_f9_on_exit"];
+const EAR_KEYS: FieldKey[] = ["python", "device", "engine", "stt_model", "stt_http_port", "model", "sensevoice_dir", "language", "initial_prompt", "silence", "max_len", "target_session", "queue_mode", "auto_start", "f9_hotkey", "f9_python", "auto_start_f9", "stop_f9_on_exit"];
 /** 嗓子（念话）那一页的字段。 */
 const MOUTH_KEYS: FieldKey[] = ["speak_reply"];
 

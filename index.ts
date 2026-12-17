@@ -12,9 +12,34 @@ import { closeSync, constants, copyFileSync, existsSync, linkSync, mkdirSync, mk
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
+import { createServer } from "node:http";
 import { normalizeHotkey, readBody, renderPage, sanitize } from "./ui.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
+
+/** 从 multipart/form-data 里取出 name="file" 的那一段音频。只认第一段 file。 */
+function pickMultipartFile(buf: Buffer, contentType: string): Buffer | null {
+  const m = /boundary=(?:"([^"]+)"|([^;]+))/i.exec(contentType);
+  if (!m) return null;
+  const boundary = "--" + (m[1] || m[2]).trim();
+  const bs = Buffer.from(boundary);
+  let idx = buf.indexOf(bs);
+  while (idx >= 0) {
+    const after = idx + bs.length;
+    if (buf.subarray(after, after + 2).toString() === "--") break;
+    const hEnd = buf.indexOf("\r\n\r\n", after);
+    if (hEnd < 0) break;
+    const header = buf.subarray(after, hEnd).toString("utf8");
+    const next = buf.indexOf(bs, hEnd + 4);
+    if (next < 0) break;
+    let partEnd = next;
+    if (buf[partEnd - 2] === 0x0d && buf[partEnd - 1] === 0x0a) partEnd -= 2;
+    const dm = /name="([^"]*)"/i.exec(header);
+    if (dm && dm[1] === "file") return buf.subarray(hEnd + 4, partEnd);
+    idx = next;
+  }
+  return null;
+}
 
 /** 念话那套插件在哪一个上：新的是 voice-gsv（嗓子），老的 mouth 已经并进去了。
  *  返回插件 id，没有可用插件时返回 null。 */
@@ -69,6 +94,8 @@ const DEFAULTS = {
   speak_reply: false,
   /** WhaleLife 启动时自动开始监听。 */
   auto_start: false,
+  /** OpenAI 兼容的语音转文字口（给官方 QQ 私聊这类别的插件用）端口；0 = 关。127.0.0.1:port/v1/audio/transcriptions */
+  stt_http_port: 9896,
   /** F9 扩展用哪个解释器；留空 = 用 python 同目录下的 pythonw.exe（不起黑窗口）。 */
   f9_python: "",
   /** WhaleLife 启动时把 F9 扩展一起拉起来。 */
@@ -1028,11 +1055,8 @@ export async function apply(ctx: Context) {
     return { ok: false, lines };
   };
 
-  /** 识别一个 wav 文件（16bit PCM）。 */
-  const recognize = async (wavPath: string): Promise<{ ok: boolean; text?: string; error?: string; note?: string }> => {
-    await reload();
-    const stt = sttSidecar();
-    if (stt.error !== undefined) return { ok: false, error: `语音转文字模型配置有问题：${stt.error}` };
+  /** 用给定的边车参数识别一个 wav 文件（16bit PCM）。 */
+  const recognizeWith = async (wavPath: string, stt: { args: string[]; env: Record<string, string> }): Promise<{ ok: boolean; text?: string; error?: string; note?: string }> => {
     const out = await runSidecar(["--recognize", wavPath], stt);
     const line = sidecarOut(out);
     if (!line) {
@@ -1046,6 +1070,14 @@ export async function apply(ctx: Context) {
     } catch {
       return { ok: false, error: `输出解不开：${line.slice(0, 160)}` };
     }
+  };
+
+  /** 识别一个 wav 文件：按宿主选的语音转文字模型走（没选就本地边车）。 */
+  const recognize = async (wavPath: string) => {
+    await reload();
+    const stt = sttSidecar();
+    if (stt.error !== undefined) return { ok: false, error: `语音转文字模型配置有问题：${stt.error}` };
+    return recognizeWith(wavPath, stt);
   };
 
   // 只转写、不投递：给别的插件用（QQ 群聊收语音时调）。勘 2026-12-16
@@ -1066,6 +1098,64 @@ export async function apply(ctx: Context) {
       }
     },
   });
+
+  // —— OpenAI 兼容的语音转文字口 ——
+  // 宿主的 /plugins 路由要登录 cookie，别的插件发 HTTP 过不来（官方 QQ 私聊认
+  // protocol=openai-compatible 的 stt 模型，自己拼 URL 发 multipart）。耳朵在
+  // 127.0.0.1 上单开一个小口给它：POST /v1/audio/transcriptions -> { text }。
+  // 端口取 stt_http_port（默认 9896），填 0 关掉。只绑回环，不对外。
+  {
+    const portNum = Number((cfg as any).stt_http_port);
+    if (Number.isFinite(portNum) && portNum > 0) {
+      const sttHttp = createServer(async (req: any, res: any) => {
+        const reply = (code: number, body: any) => {
+          res.writeHead(code, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+          res.end(JSON.stringify(body));
+        };
+        try {
+          const url = new URL(req.url ?? "/", "http://127.0.0.1");
+          if (req.method === "GET" && url.pathname === "/v1/models") {
+            return reply(200, { object: "list", data: [{ id: "ear", object: "model", owned_by: "whalelife" }] });
+          }
+          if (req.method !== "POST" || url.pathname !== "/v1/audio/transcriptions") {
+            return reply(404, { error: { message: "没有这个接口" } });
+          }
+          const chunks: Buffer[] = [];
+          let size = 0;
+          for await (const chunk of req) {
+            size += chunk.length;
+            if (size > 32 * 1024 * 1024) return reply(413, { error: { message: "音频太大（超过 32MB）" } });
+            chunks.push(Buffer.from(chunk));
+          }
+          const raw = Buffer.concat(chunks);
+          const ctype = String(req.headers["content-type"] ?? "");
+          let audio: Buffer | null = null;
+          if (ctype.toLowerCase().includes("multipart/form-data")) audio = pickMultipartFile(raw, ctype);
+          else if (raw.length && (ctype.startsWith("audio/") || ctype.startsWith("application/octet-stream"))) audio = raw;
+          if (!audio || !audio.length) {
+            return reply(400, { error: { message: "没收到音频（multipart 的 file 字段，或 audio/* 请求体）" } });
+          }
+          let dir = "";
+          try {
+            dir = mkdtempSync(join(tmpdir(), "whalelife-ear-http-"));
+            const file = join(dir, "in.wav");
+            writeFileSync(file, audio);
+            // 说话走本地边车，不走 stt_model——不然选到「耳朵自己那条」会自己套自己。
+            const r = await recognizeWith(file, { args: [], env: {} });
+            if (!r.ok) return reply(500, { error: { message: r.error ?? "识别失败" } });
+            return reply(200, { text: String(r.text ?? "").trim() });
+          } finally {
+            if (dir) { try { rmSync(dir, { recursive: true, force: true }); } catch { /* 清理失败不影响结果 */ } }
+          }
+        } catch (error: any) {
+          try { reply(500, { error: { message: error?.message ?? String(error) } }); } catch { /* 连接已断 */ }
+        }
+      });
+      sttHttp.on("error", (error: any) => ctx.logger.warn(`耳朵 OpenAI 兼容接口起不来（${portNum}）：${error?.message ?? error}`));
+      sttHttp.listen(portNum, "127.0.0.1", () => ctx.logger.info(`耳朵 OpenAI 兼容接口：http://127.0.0.1:${portNum}/v1`));
+      ctx.effect(() => () => { try { sttHttp.close(); } catch { /* 已关 */ } });
+    }
+  }
 
   /** 读客户端上传的原始字节，限 8MB。 */
   const readAudio = async (req: any): Promise<Buffer> => {
