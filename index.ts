@@ -833,6 +833,9 @@ export async function apply(ctx: Context) {
   };
 
   const f9Start = async (): Promise<{ ok: boolean; reason?: string; pid?: number | null; python?: string }> => {
+    if (process.platform !== "win32") {
+      return { ok: false, reason: `F9 全局热键只在 Windows 上做（当前 ${process.platform}）。麦克风用 ear_start 听就行` };
+    }
     if (f9Child) return { ok: false, reason: "已经在跑了" };
     await reload();
     if (f9Child) return { ok: false, reason: "已经在跑了" };
@@ -918,6 +921,7 @@ export async function apply(ctx: Context) {
   };
 
   const f9State = () => ({
+    supported: process.platform === "win32",
     running: !!f9Child,
     dataDir: f9Data,
     pid: f9Child?.pid ?? null,
