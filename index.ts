@@ -1055,13 +1055,23 @@ export async function apply(ctx: Context) {
     return { ok: false, lines };
   };
 
+  // 一次只跑一个识别边车：冷启动每个要吃掉好几个 G 的提交内存，两个一起加载会撞上
+  // Windows 的虚拟内存耗尽，后一个直接被掐死（日志只有半截 Loading pretrained params）。勘 2026-12-18
+  let recognizeChain: Promise<unknown> = Promise.resolve();
+  const enqueueRecognize = <T>(fn: () => Promise<T>): Promise<T> => {
+    const next = recognizeChain.then(fn, fn);
+    recognizeChain = next.then(() => undefined, () => undefined);
+    return next;
+  };
+
   /** 用给定的边车参数识别一个 wav 文件（16bit PCM）。 */
   const recognizeWith = async (wavPath: string, stt: { args: string[]; env: Record<string, string> }): Promise<{ ok: boolean; text?: string; error?: string; note?: string }> => {
-    const out = await runSidecar(["--recognize", wavPath], stt);
+    const out = await enqueueRecognize(() => runSidecar(["--recognize", wavPath], stt));
     const line = sidecarOut(out);
     if (!line) {
       const tail = String(out?.stderr ?? "").trim().split(/\r?\n/).slice(-3).join(" / ");
-      return { ok: false, error: explainMissing(`边车没给结果${tail ? "：" + tail : ""}`) };
+      const code = out?.status === null || out?.status === undefined ? "" : `（退出码 ${out.status}）`;
+      return { ok: false, error: explainMissing(`边车没给结果${code}${tail ? "：" + tail : ""}`) };
     }
     try {
       const data = JSON.parse(line);
